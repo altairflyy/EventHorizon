@@ -1,0 +1,7 @@
+/target
+/dist
+*.log
+*.bmp
+*.toml.tmp
+/event-horizon.toml
+*.zip

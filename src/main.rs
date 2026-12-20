@@ -1,0 +1,629 @@
+#![windows_subsystem = "windows"]
+// All Win32 callbacks run on the OLE STA. Forward work to the outer message
+// loop so modal Shell calls cannot reenter an outstanding mutable borrow.
+#![allow(unsafe_op_in_unsafe_fn)]
+use event_horizon::{
+    model::*,
+    renderer::Renderer,
+    settings::{self, Settings},
+    shell,
+};
+use std::{cell::Cell, collections::VecDeque, io::Write, time::Instant};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{LibraryLoader::*, Ole::*, Power::*, RemoteDesktop::*, SystemServices::*},
+        UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, Result, w},
+};
+thread_local! {static WINDOW:Cell<HWND>=Cell::default();static LOCKED:Cell<bool>=const{Cell::new(false)};static TASK:Cell<u32>=const{Cell::new(0)};}
+const CHECK: u32 = WM_APP + 10;
+const CHANGE: u32 = WM_APP + 1;
+unsafe fn post(h: HWND, id: u32, v: usize) {
+    let _ = PostMessageW(Some(h), id, WPARAM(v), LPARAM(0));
+}
+unsafe extern "system" fn visibility(
+    _: HWINEVENTHOOK,
+    _: u32,
+    h: HWND,
+    obj: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if obj == 0 && !h.is_invalid() && GetAncestor(h, GA_ROOT) == h {
+        SetTimer(Some(WINDOW.get()), 2, 120, None);
+    }
+}
+unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        CHANGE => {
+            SetTimer(Some(h), 3, 200, None);
+        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as _),
+        WM_MOUSEMOVE => {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                dwFlags: TME_LEAVE,
+                hwndTrack: h,
+                ..Default::default()
+            };
+            let _ = TrackMouseEvent(&mut t);
+            post(h, WM_APP + 5, 1);
+        }
+        0x02a3 => post(h, WM_APP + 5, 0),
+        WM_LBUTTONDBLCLK => post(h, WM_APP + 6, 1),
+        WM_LBUTTONDOWN if !LOCKED.get() => {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() && DragDetect(h, pt).as_bool() {
+                let _ = ReleaseCapture();
+                SendMessageW(
+                    h,
+                    WM_NCLBUTTONDOWN,
+                    Some(WPARAM(HTCAPTION as _)),
+                    Some(LPARAM(
+                        ((pt.y as u16 as usize) << 16 | pt.x as u16 as usize) as isize,
+                    )),
+                );
+            }
+        }
+        WM_EXITSIZEMOVE => post(h, WM_APP + 7, 0),
+        WM_RBUTTONUP | WM_CONTEXTMENU => post(h, WM_APP + 6, 0),
+        WM_DISPLAYCHANGE | WM_DPICHANGED => post(h, WM_APP + 8, 0),
+        WM_WTSSESSION_CHANGE => match w.0 {
+            7 => post(h, CHECK, 1),
+            8 => post(h, CHECK, 2),
+            _ => {}
+        },
+        WM_POWERBROADCAST => {
+            match w.0 {
+                4 => post(h, CHECK, 3),
+                7 | 18 => post(h, CHECK, 4),
+                0x8013 if l.0 != 0 => {
+                    // POWERBROADCAST_SETTING from the registered console display notification.
+                    let p = l.0 as *const POWERBROADCAST_SETTING;
+                    if (*p).PowerSetting == GUID_CONSOLE_DISPLAY_STATE && (*p).DataLength >= 4 {
+                        post(h, CHECK, if (*p).Data[0] == 0 { 5 } else { 6 });
+                    }
+                }
+                _ => {}
+            }
+            return LRESULT(1);
+        }
+        WM_CLOSE => PostQuitMessage(0),
+        _ if m == TASK.get() && m != 0 => post(h, WM_APP + 9, 0),
+        _ => return DefWindowProcW(h, m, w, l),
+    }
+    LRESULT(0)
+}
+unsafe fn menu(h: HWND, s: &Settings) -> Result<usize> {
+    let m = CreatePopupMenu()?;
+    for (i, t) in [
+        "Apri cestino",
+        "Svuota cestino…",
+        "Proprietà",
+        "Impostazioni Event Horizon",
+        "Blocca posizione",
+        "Sospendi animazioni",
+        "Esporta diagnostica",
+        "Esci",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let flags = if (i == 4 && s.locked) || (i == 5 && s.paused) {
+            MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(m, flags, i + 1, &HSTRING::from(*t))?;
+    }
+    let mut p = POINT::default();
+    GetCursorPos(&mut p)?;
+    let _ = SetForegroundWindow(h);
+    let n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
+    DestroyMenu(m)?;
+    Ok(n as usize)
+}
+unsafe fn position(h: HWND, s: &Settings, size: i32) -> Result<u32> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as _;
+    let mon = MonitorFromPoint(POINT { x: s.x, y: s.y }, MONITOR_DEFAULTTONEAREST);
+    GetMonitorInfoW(mon, &mut info.monitorInfo).ok()?;
+    let r = info.monitorInfo.rcWork;
+    let x = s.x.clamp(r.left, (r.right - size).max(r.left));
+    let y = s.y.clamp(r.top, (r.bottom - size).max(r.top));
+    SetWindowPos(
+        h,
+        Some(HWND_BOTTOM),
+        x,
+        y,
+        size,
+        size,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    )?;
+    let region = CreateEllipticRgn(0, 0, size + 1, size + 1);
+    if SetWindowRgn(h, Some(region), true) == 0 {
+        let _ = DeleteObject(region.into());
+    }
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as _,
+        ..Default::default()
+    };
+    let _ = EnumDisplaySettingsW(
+        windows::core::PCWSTR(info.szDevice.as_ptr()),
+        ENUM_CURRENT_SETTINGS,
+        &mut mode,
+    );
+    Ok(if mode.dmDisplayFrequency > 1 {
+        mode.dmDisplayFrequency
+    } else {
+        60
+    })
+}
+unsafe fn covered(h: HWND, gaming: bool) -> bool {
+    let mut r = RECT::default();
+    if GetWindowRect(h, &mut r).is_err() {
+        return false;
+    }
+    let mut next = h;
+    for _ in 0..1024 {
+        let Ok(a) = GetWindow(next, GW_HWNDPREV) else {
+            break;
+        };
+        next = a;
+        if !IsWindowVisible(a).as_bool() || IsIconic(a).as_bool() {
+            continue;
+        }
+        let mut b = RECT::default();
+        if GetWindowRect(a, &mut b).is_err()
+            || b.left > r.left
+            || b.top > r.top
+            || b.right < r.right
+            || b.bottom < r.bottom
+        {
+            continue;
+        }
+        let mut class = [0; 64];
+        let n = GetClassNameW(a, &mut class);
+        if matches!(
+            String::from_utf16_lossy(&class[..n as usize]).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd"
+        ) {
+            continue;
+        }
+        let mut cloak = 0u32;
+        let _ = DwmGetWindowAttribute(a, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4);
+        if cloak == 0
+            && (GetWindowLongW(a, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 == 0
+                || gaming && a == GetForegroundWindow())
+        {
+            return true;
+        }
+    }
+    false
+}
+fn directory() -> std::path::PathBuf {
+    std::env::current_exe()
+        .unwrap_or_default()
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_owned()
+}
+#[derive(Default)]
+struct Log {
+    events: VecDeque<String>,
+    times: VecDeque<u128>,
+    frames: u64,
+    id: u64,
+    level: u32,
+}
+impl Log {
+    fn add(&mut self, msg: String) {
+        if self.level == 0 {
+            return;
+        }
+        self.id += 1;
+        let line = format!(
+            "utc_ms={} id={} frames={} {}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            self.id,
+            self.frames,
+            msg
+        );
+        if self.events.len() == 128 {
+            self.events.pop_front();
+        }
+        self.events.push_back(line.clone());
+        let path = directory().join("horizon.log");
+        if path.metadata().is_ok_and(|m| m.len() > 512000) {
+            let _ = std::fs::rename(&path, path.with_extension("old.log"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    fn summary(&mut self) {
+        let mut t: Vec<_> = self.times.iter().copied().collect();
+        t.sort_unstable();
+        if !t.is_empty() {
+            let p = |i: usize| t[(t.len() - 1) * i / 100];
+            self.add(format!("draw_us p50={} p95={} p99={}", p(50), p(95), p(99)));
+        }
+    }
+}
+fn notice(t: &str) {
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(t),
+            w!("Event Horizon"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+unsafe fn run() -> Result<()> {
+    let start = Instant::now();
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    OleInitialize(None)?;
+    let class = w!("EventHorizon.Native");
+    let configure = std::env::args().any(|a| a == "--settings");
+    if let Ok(existing) = FindWindowW(class, None) {
+        if configure {
+            post(existing, WM_APP + 10, 99);
+        }
+        return Ok(());
+    }
+    let instance = GetModuleHandleW(None)?;
+    TASK.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        style: CS_DBLCLKS,
+        hInstance: instance.into(),
+        lpszClassName: class,
+        hCursor: LoadCursorW(None, IDC_HAND)?,
+        ..Default::default()
+    });
+    let h = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+        class,
+        w!("Event Horizon"),
+        WS_POPUP,
+        0,
+        0,
+        48,
+        48,
+        None,
+        None,
+        Some(instance.into()),
+        None,
+    )?;
+    WINDOW.set(h);
+    let mut s = Settings::load();
+    LOCKED.set(s.locked);
+    if !directory().join("event-horizon.toml").exists() {
+        s.save();
+    }
+    let mut log = Log {
+        level: s.log_level,
+        ..Default::default()
+    };
+    let mut guard = shell::register(h)?;
+    let mut stats = shell::query()?;
+    let mut motion = Motion {
+        current: growth(&s, stats),
+        target: growth(&s, stats),
+        ..Default::default()
+    };
+    let mut hz = position(h, &s, 48)?;
+    let mut gpu = Renderer::new(h, &s.gpu).or_else(|_| Renderer::new(h, "auto"))?;
+    log.add(format!(
+        "backend=D3D11 gpu={:?} stats={stats:?} init_ms={}",
+        gpu.name,
+        start.elapsed().as_millis()
+    ));
+    let power = RegisterPowerSettingNotification(
+        HANDLE(h.0),
+        &GUID_CONSOLE_DISPLAY_STATE,
+        DEVICE_NOTIFY_WINDOW_HANDLE,
+    )
+    .ok();
+    let _ = WTSRegisterSessionNotification(h, 0);
+    let hooks = [
+        (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    ]
+    .map(|(a, b)| {
+        SetWinEventHook(
+            a,
+            b,
+            None,
+            Some(visibility),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    });
+    let (mut blocked, mut hidden, mut hover, mut drag, mut size, mut fps) =
+        (0u32, false, false, false, 0, u32::MAX);
+    let mut last = Instant::now();
+    let mut msg = MSG::default();
+    post(h, CHECK, 0);
+    if configure {
+        settings::show(h);
+    }
+    let sample = std::env::args().any(|a| a == "--preview");
+    let force = std::env::args().any(|a| a == "--bench-visible");
+    log.add(format!("force_render={force}"));
+    if force || std::env::args().any(|a| a == "--benchmark") {
+        SetTimer(Some(h), 4, 15000, None);
+    }
+    loop {
+        let got = GetMessageW(&mut msg, None, 0, 0);
+        if got.0 <= 0 {
+            break;
+        }
+        let m = msg.message;
+        let v = msg.wParam.0;
+        if msg.hwnd != h || !(m == WM_TIMER || (CHANGE..=CHECK).contains(&m)) {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+        let mut redraw = false;
+        match (m, v) {
+            (WM_TIMER, 4) => break,
+            (CHANGE, _) => {
+                SetTimer(Some(h), 3, 200, None);
+                continue;
+            }
+            (WM_TIMER, 3) => {
+                let _ = KillTimer(Some(h), 3);
+                match shell::query() {
+                    Ok(new) if new != stats => {
+                        motion.burst = if new > stats { 1. } else { -1. };
+                        stats = new;
+                        motion.target = growth(&s, new);
+                        log.add(format!(
+                            "shell stats={stats:?} target={} burst={}",
+                            motion.target, motion.burst
+                        ));
+                        redraw = true;
+                    }
+                    Err(e) => log.add(format!("query_error={:?}", e.code())),
+                    _ => {}
+                }
+            }
+            (WM_TIMER, 2) | (CHECK, _) => {
+                let _ = KillTimer(Some(h), 2);
+                if m == CHECK && v == 99 {
+                    settings::show(h);
+                }
+                if m == CHECK && (1..=6).contains(&v) {
+                    let bit = 1 << ((v - 1) / 2);
+                    if v % 2 == 1 {
+                        blocked |= bit
+                    } else {
+                        blocked &= !bit;
+                        post(h, CHANGE, 0);
+                    }
+                }
+                hidden = !force && covered(h, s.gaming);
+                redraw = size == 0 || (fps == 0 && !s.paused);
+            }
+            (WM_TIMER, 1) => redraw = true,
+            (WM_TIMER, _) => continue,
+            _ => match m - WM_APP {
+                2 => drag = v != 0,
+                3 => {
+                    log.add(format!("drop confirmed={v} remaining={}", msg.lParam.0));
+                    post(h, CHANGE, 0);
+                    if msg.lParam.0 != 0 {
+                        notice(&format!(
+                            "Spostati e verificati: {v}. Non confermati o non elaborati: {}. Controlla il cestino.",
+                            msg.lParam.0
+                        ));
+                    }
+                }
+                4 => {
+                    let new = Settings::load();
+                    if new.gpu != s.gpu {
+                        drop(gpu);
+                        gpu = Renderer::new(h, &new.gpu).or_else(|_| Renderer::new(h, "auto"))?;
+                    }
+                    s = new;
+                    LOCKED.set(s.locked);
+                    log.level = s.log_level;
+                    motion.target = growth(&s, stats);
+                    size = 0;
+                    redraw = true;
+                    post(h, CHECK, 0);
+                }
+                5 => hover = v != 0,
+                6 => {
+                    let cmd = if v == 0 { menu(h, &s)? } else { 1 };
+                    let op = match cmd {
+                        1 => shell::open(),
+                        2 => shell::empty(),
+                        3 => shell::properties(),
+                        4 => {
+                            settings::show(h);
+                            Ok(())
+                        }
+                        5 | 6 => {
+                            if cmd == 5 {
+                                s.locked = !s.locked;
+                                LOCKED.set(s.locked)
+                            } else {
+                                s.paused = !s.paused;
+                            }
+                            s.save();
+                            Ok(())
+                        }
+                        7 => {
+                            log.summary();
+                            let path = directory().join("diagnostic.txt");
+                            if std::fs::write(
+                                &path,
+                                format!(
+                                    "size={size} fps={fps} stats={stats:?} mass={} hz={hz}\n{}",
+                                    motion.current,
+                                    log.events.make_contiguous().join("\n")
+                                ),
+                            )
+                            .is_ok()
+                            {
+                                notice("Salvato diagnostic.txt accanto al programma.")
+                            }
+                            Ok(())
+                        }
+                        8 => break,
+                        _ => Ok(()),
+                    };
+                    if let Err(e) = op {
+                        notice(&format!("Operazione non completata ({:?})", e.code()));
+                    }
+                    post(h, CHECK, 0);
+                }
+                7 => {
+                    let mut r = RECT::default();
+                    GetWindowRect(h, &mut r)?;
+                    s.x = r.left;
+                    s.y = r.top;
+                    s.save();
+                    hz = position(h, &s, size.max(1))?;
+                    post(h, CHECK, 0);
+                }
+                8 => {
+                    size = 0;
+                    redraw = true;
+                    post(h, CHECK, 0);
+                }
+                9 => {
+                    drop(guard);
+                    guard = shell::register(h)?;
+                    post(h, CHANGE, 0);
+                    post(h, CHECK, 0);
+                    size = 0;
+                    redraw = true;
+                    log.add("explorer_restart".into());
+                }
+                _ => continue,
+            },
+        }
+        let stopped = hidden || blocked != 0;
+        if (!stopped && redraw) || sample || (size == 0 && log.frames == 0) {
+            let now = Instant::now();
+            let dt = (now - last).as_secs_f32();
+            last = now;
+            if s.paused {
+                motion.current = motion.target;
+            } else {
+                motion.step(dt, hover || drag);
+            }
+            let next = if sample {
+                640
+            } else {
+                ((s.min + motion.current * (s.max - s.min)) * GetDpiForWindow(h) as f32 / 96.)
+                    .round() as i32
+            };
+            if next != size {
+                size = next;
+                hz = position(h, &s, size)?;
+                if log.level >= 2 {
+                    log.add(format!("size={size} hz={hz} z=bottom"));
+                }
+            }
+            let [r, g, b] = s.color;
+            let args = [
+                motion.time,
+                motion.current,
+                motion.hover,
+                motion.burst,
+                s.brightness,
+                s.rotation,
+                s.particles,
+                s.bloom,
+                s.lens,
+                s.opacity,
+                s.quality,
+                s.effects,
+                r,
+                g,
+                b,
+                s.debug as u8 as f32 + 2. * drag as u8 as f32,
+            ];
+            let begin = Instant::now();
+            if let Err(e) = gpu.draw(size as u32, args) {
+                log.add(format!("device_error={:?}", e.code()));
+                drop(gpu);
+                gpu = Renderer::new(h, "auto")?;
+                gpu.draw(size as u32, args)?;
+                log.add("recovered".into());
+            }
+            if sample {
+                gpu.snapshot(&directory().join("preview.bmp"))?;
+                break;
+            }
+            if log.times.len() == 2048 {
+                log.times.pop_front();
+            }
+            log.times.push_back(begin.elapsed().as_micros());
+            log.frames += 1;
+            if log.frames == 1 {
+                log.add(format!(
+                    "first_frame_ms={} size={size}",
+                    start.elapsed().as_millis()
+                ));
+            }
+        }
+        let rate = motion.fps(stopped, hover || drag, &s, hz);
+        if rate != fps {
+            fps = rate;
+            let _ = KillTimer(Some(h), 1);
+            if fps > 0 {
+                SetTimer(Some(h), 1, 1000u32.div_ceil(fps), None);
+            }
+            log.add(format!(
+                "fps={fps} hidden={hidden} blocked={blocked} hover={hover} drag={drag} paused={}",
+                s.paused
+            ));
+        }
+    }
+    log.summary();
+    for hook in hooks {
+        let _ = UnhookWinEvent(hook);
+    }
+    if let Some(p) = power {
+        let _ = UnregisterPowerSettingNotification(p);
+    }
+    let _ = WTSUnRegisterSessionNotification(h);
+    drop(guard);
+    drop(gpu);
+    DestroyWindow(h)?;
+    Ok(())
+}
+fn main() {
+    unsafe {
+        let result = run();
+        if let Err(e) = result {
+            let _ = std::fs::write(directory().join("failure.log"), format!("{e:?}"));
+            if !std::env::args().any(|a| a.starts_with("--")) {
+                notice(&format!("Errore di Event Horizon: {e}"));
+            }
+            std::process::exit(1)
+        }
+        OleUninitialize();
+    }
+}
