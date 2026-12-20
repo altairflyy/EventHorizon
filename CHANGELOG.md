@@ -4,6 +4,12 @@ All notable changes to **Event Horizon** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-20
+
+### Changed
+- Localized the entire application UI (context menu, dialogs, error notices, settings window, buttons, and auto-start prompts) into English.
+- Translated `docs/VERIFICA.md`, `scripts/measure.ps1`, and remaining test fixture strings into English so the whole repository is consistently English.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

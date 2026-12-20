@@ -1,34 +1,38 @@
-# Verifica tecnica · anteprima 0.1.0
+# Technical Verification · v0.1.0 Preview Baseline
 
-## Scelte
+> Historical development verification notes originally recorded for the `v0.1.0` preview. For later changes (`v0.2.0`–`v0.3.1`), see [CHANGELOG.md](../CHANGELOG.md).
 
-Workspace Rust a pacchetto unico con libreria per modello, configurazione, Shell e renderer. Rust 1.100.1, Cargo.lock per le versioni esatte. Consultati wgpu 31.0.1 e windows 0.101.0. La variante [CompositionVisual](https://docs.rs/wgpu/31.0.1/wgpu/enum.SurfaceTargetUnsafe.html) usa un puntatore COM valido e richiede gestione esplicita della durata. Il percorso adottato usa windows-rs 0.62.2, compilato e provato localmente, e [DXGI per DirectComposition](https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition). Evita il runtime wgpu e un ulteriore strato di interop. Non è stato misurato un vantaggio rispetto a DX12. HLSL incorporato e compilato all’inizializzazione, BGRA premoltiplicato SDR, due buffer e vista riusata. Lente e bloom analitici, nessuna acquisizione. La texture del wallpaper richiederebbe mappatura per monitor, slideshow, modalità di riempimento e sincronizzazione. Non riprodurrebbe icone o wallpaper dinamici.
+## Architecture Decisions
 
-Finestra tool non attivante in fondo allo z-order, regione ellittica. Nessun reparenting a WorkerW o Progman. Non sostituisce la Shell. Gli angoli sono esclusi, l’area circolare interna resta interattiva anche nei punti quasi trasparenti. Possibili limiti con Mostra desktop, shell diverse, desktop virtuali, finestre sovrapposte o composizione HDR. Il controllo di occlusione cerca una singola finestra coprente. Gli eventi WinEvent sono fuori processo senza iniezione. Notifiche WTS, alimentazione, DPI, TaskbarCreated e Shell. Una perdita del dispositivo in draw comporta un tentativo di ricostruzione.
+Single-package Rust workspace with a library crate for model, configuration, Shell integration, and renderer (`rustc 1.100.1`, exact versions pinned in `Cargo.lock`). Evaluated `wgpu 31.0.1` and `windows 0.101.0`; `wgpu`'s `CompositionVisual` path requires explicit COM lifetime management. The chosen stack uses `windows 0.62.2` directly with [DXGI for DirectComposition](https://learn.microsoft.com/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition), avoiding an extra runtime and interop layer. No advantage over DX12 was measured.
 
-La massa logaritmica è interpolata sui diametri di riferimento, con smorzamento temporale. La capacità manuale equipara il pieno a 1 TB prima dei pesi. Le variazioni aggregate distinguono crescita e calo, senza attribuire una causa certa. Auto ed eco preferiscono l’uscita del monitor al momento della creazione, integrated/dedicated usano gli estremi di VRAM dedicata come euristica. Se manca il nome richiesto viene tentata la scelta automatica. Nessuna stima energetica tra adattatori.
+At the `v0.1.0` baseline, HLSL was embedded and compiled at startup; rendering uses premultiplied SDR BGRA, two swap-chain buffers, and a reused render-target view. (Since `v0.3.0`, HLSL is precompiled at build time with `fxc.exe` and live desktop refraction is optionally supported via `IDXGIOutputDuplication` with `BitBlt` fallback.)
 
-## Prove locali
+Non-activating tool window at the bottom of the z-order with an elliptical hit-test region. No reparenting into `WorkerW` or `Progman`, and no replacement of the Windows Shell. Corners are excluded; the circular interior remains interactive even in nearly transparent regions. Possible edge cases exist with Show Desktop, alternate shells, virtual desktops, overlapping windows, or HDR composition. Occlusion checks look for a single covering window. WinEvent hooks run out-of-process without injection. Handles WTS session, power, DPI, `TaskbarCreated`, and Shell notifications. Device loss during draw triggers a recovery rebuild.
 
-Windows 11 x64, RTX 4070 Ti. Nove test ordinari, inclusa regressione di 1.000 cicli, shader compilati, serializzazione, monotonia e selezione GPU simulata. Tre prove opt-in eseguite separatamente con cargo test --lib NOME -- --ignored --nocapture. Le due prove di riciclo lasciano file temporanei nel cestino se ripetute.
+Logarithmic mass interpolates reference diameters with exponential time damping. Manual `capacity` scales full mass to 1 TB before weights. Aggregate Recycle Bin deltas distinguish growth vs. shrinkage without attributing a specific cause. `auto` and `eco` prefer the monitor's owning adapter at creation time; `integrated`/`dedicated` select VRAM extremes as a heuristic. If a requested adapter name is missing, automatic selection is attempted as a fallback. No cross-adapter power estimation is performed.
 
-- hardware_preview ha prodotto un BMP tramite GPU. Controllata anche l’anteprima dell’eseguibile.
-- temporary_recycle ha evidenziato un falso negativo per COPYENGINE_S_DONT_PROCESS_CHILDREN. Corretto verificando HRESULT riuscito e oggetto risultante. Ripetizione superata.
-- ole_roundtrip ha usato IDataObject reale e chiamate dirette al target, rifiuto Shift e rilascio di 8.192 byte. Notifiche nell’app separata da 19 a 20 elementi. Ripristinati soltanto i quattro file di prova tramite Shell e rimossi dal percorso temporaneo. Ritorno a 16 elementi e impulso negativo osservato. Nessuno svuotamento effettuato.
+## Local Checks (`v0.1.0` Baseline)
 
-Il target usa [FOFX_RECYCLEONDELETE](https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags), veto in PreDeleteItem senza flag di riciclo, verifica PostDeleteItem, controllo di annullamento e DROPEFFECT_NONE in uscita per evitare una seconda eliminazione. Non c’è un ramo di eliminazione permanente. I controlli sui percorsi non eliminano le corse con modifiche concorrenti. Restano da qualificare quota esaurita, criteri che disabilitano il cestino, file grandi, percorsi lunghi, cartelle complesse, file bloccati, annullamenti e successi parziali. Usare un ambiente isolato e dati sacrificabili per queste prove.
+Windows 11 x64, RTX 4070 Ti. Nine standard tests including a 1,000-cycle regression test, shader compilation, TOML serialization, monotonicity, and simulated GPU selection. Three opt-in tests run separately via `cargo test --lib <NAME> -- --ignored --nocapture`. The two recycle tests leave temporary files in the Recycle Bin if repeated.
 
-## Prestazioni osservate
+- `hardware_preview` produced a BMP via hardware GPU; executable preview was also checked.
+- `temporary_recycle` caught a false negative caused by `COPYENGINE_S_DONT_PROCESS_CHILDREN`. Fixed by verifying a successful `HRESULT` and resulting item. Repeat passed.
+- `ole_roundtrip` exercised a real `IDataObject` and direct target calls, Shift rejection, and recycling of 8,192 bytes. Shell notifications updated the running app from 19 to 20 items. Only the four test files were restored via Shell and deleted from the temporary path; count returned to 16 with a negative burst observed. The real Recycle Bin was never emptied.
 
-Campioni di sviluppo, diametro 74 px. CPU normalizzata a tutti i processori logici, intervallo centrale di 10 s su esecuzioni di 15 s. Le misure sono prese durante lo sviluppo e non costituiscono garanzie sul pacchetto finale.
+The drop target uses [`FOFX_RECYCLEONDELETE`](https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags), vetoes `PreDeleteItem` without the recycle flag, verifies `PostDeleteItem`, checks cancellation, and returns `DROPEFFECT_NONE` so Explorer never triggers a second delete. There is no permanent-delete branch. Path checks do not eliminate concurrent modification races. Remaining edge cases to qualify in an isolated environment with disposable data: exhausted quota, policies disabling the Recycle Bin, very large files, long paths, complex folders, locked files, cancellations, and partial successes.
 
-| Condizione | CPU | Working set | Private bytes | Thread | Handle iniziali/finali | Frame |
-|---|---:|---:|---:|---:|---:|---:|
-| Coperto, inclusa notifica Shell | 0,016% | 49,85 MiB | 54,93 MiB | 28 | 488/488 | 1 iniziale |
-| Rendering forzato 8 FPS | 0,047% | 52,92 MiB | 55,86 MiB | 29 | 493/493 | 117 |
+## Observed Development Performance (`v0.1.0` Baseline)
 
-Compact, 117 frame in 15 s, primo frame a 374 ms. Durata CPU di draw incluso Present P50/P95/P99 pari a 0,998/2,435/2,932 ms. Non misura la latenza del display. Contatori GPU Process Memory del PID 10.289.152 byte dedicati e 704.512 condivisi. Esempi GPU Engine 3D 0,0267–0,0269%. Render forzato, senza gioco. In una transizione 83 frame in 1,29 s contro una richiesta di 165 FPS. SetTimer limita la cadenza. Profilo release 620.032 byte contro compact 553.472 a parità di sorgente intermedia. Scelto compact con thin LTO, un’unità e stripping. Il target di memoria privata non è raggiunto.
+Development samples at `74 px` diameter. CPU normalized across all logical processors over the central 10 s of 15 s runs. Development samples only — not guarantees for every GPU/configuration.
 
-## Copertura residua
+| Condition | CPU | Working Set | Private Bytes | Threads | Handles (start/end) | Frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Covered (incl. Shell notification) | 0.016% | 49.85 MiB | 54.93 MiB | 28 | 488 / 488 | 1 initial |
+| Forced rendering (8 FPS) | 0.047% | 52.92 MiB | 55.86 MiB | 29 | 493 / 493 | 117 |
 
-Non qualificati Windows 10, iGPU reale, HDR, RustyFiles, input fisico e trascinamento da Explorer, finestre e menu interattivi, riavvio Explorer, blocco sessione, sospensione, hotplug monitor, perdita GPU, registro di avvio e pannello icone. Non misurati ETW, risvegli CPU, energia, permanenza in P-state, frame time dei giochi e stabilità prolungata. Il campione breve degli handle non esclude leak. Mancano risoluzione dinamica, adattamento al carico GPU, pannello grafico con controlli singoli, ripristino globale, diagnostica completa e benchmark gaming. Workflow GitHub predisposto per avvio manuale.
+Compact profile: 117 frames in 15 s, first frame at 374 ms. CPU duration for draw including `Present` P50/P95/P99: `0.998 / 2.435 / 2.932 ms` (does not measure display latency). GPU Process Memory counters: 10,289,152 bytes dedicated, 704,512 shared. GPU Engine 3D samples: `0.0267–0.0269%` (forced render, no game running). During one transition, 83 frames ran in 1.29 s against a 165 FPS request because `SetTimer` caps cadence. `release` profile produced 620,032 bytes vs. `compact` 553,472 bytes at the same intermediate revision; `compact` (thin LTO, 1 codegen unit, stripped symbols) was selected.
+
+## Remaining Qualification Coverage
+
+Not yet qualified: Windows 10, real integrated GPUs, HDR composition, physical drag-and-drop from Explorer across scenarios, interactive Explorer restarts, session lock, sleep/resume, monitor hotplug, GPU device loss recovery, startup Registry toggles, and long-duration gaming sessions. Not yet measured: ETW traces, CPU wake-ups, power draw, P-state residency, game frame times, and extended soak stability. Short handle samples do not rule out leaks. Still planned: dynamic resolution scaling, GPU load adaptation, dedicated GUI slider panel, global recovery tooling, full diagnostics, and gaming benchmarks.

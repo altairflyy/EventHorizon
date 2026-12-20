@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/altairflyy/EventHorizon/releases/tag/v0.3.0">
+  <a href="https://github.com/altairflyy/EventHorizon/releases/tag/v0.3.1">
     <img src="https://img.shields.io/github/v/release/altairflyy/EventHorizon?include_prereleases&style=flat-square&color=d98a36&label=release" alt="Latest release" />
   </a>
   <a href="https://github.com/altairflyy/EventHorizon/actions/workflows/windows.yml">
@@ -22,11 +22,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon.exe">
-    <img src="https://img.shields.io/badge/Download-EventHorizon.exe%20(v0.3.0)-d98a36?style=for-the-badge" alt="Download EventHorizon.exe v0.3.0" />
+  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.3.1/EventHorizon.exe">
+    <img src="https://img.shields.io/badge/Download-EventHorizon.exe%20(v0.3.1)-d98a36?style=for-the-badge" alt="Download EventHorizon.exe v0.3.1" />
   </a>
   &nbsp;
-  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon-v0.3.0-windows-x64-portable.zip">
+  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.3.1/EventHorizon-v0.3.1-windows-x64-portable.zip">
     <img src="https://img.shields.io/badge/Portable%20ZIP-Windows%20x64-2b3137?style=for-the-badge" alt="Download portable ZIP" />
   </a>
 </p>
@@ -69,7 +69,7 @@
 
 ## Download & Getting Started
 
-1. Download **[EventHorizon.exe](https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon.exe)** or **[EventHorizon-v0.3.0-windows-x64-portable.zip](https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon-v0.3.0-windows-x64-portable.zip)** from the [v0.3.0 release](https://github.com/altairflyy/EventHorizon/releases/tag/v0.3.0).
+1. Download **[EventHorizon.exe](https://github.com/altairflyy/EventHorizon/releases/download/v0.3.1/EventHorizon.exe)** or **[EventHorizon-v0.3.1-windows-x64-portable.zip](https://github.com/altairflyy/EventHorizon/releases/download/v0.3.1/EventHorizon-v0.3.1-windows-x64-portable.zip)** from the [v0.3.1 release](https://github.com/altairflyy/EventHorizon/releases/tag/v0.3.1).
 2. Place the executable in a writable folder (so it can store `event-horizon.toml` and optional logs alongside itself).
 3. Double-click `EventHorizon.exe` — no installer, no console window, no admin prompt.
 4. Drag files from Windows Explorer onto the black hole to recycle them, double-click to open the Recycle Bin, or right-click to access menu actions (Open, Empty, Properties, Settings, Lock Position, Pause Animations, Export Diagnostics, Exit).
@@ -106,7 +106,7 @@ When a visible RustyFiles desktop window (`Zed::Window` carrying the `rustyfiles
 
 ## Performance
 
-Sample measurements recorded during development on **Windows 11 x64, NVIDIA RTX 4070 Ti** at `74 px` diameter (`10 s` middle window of `15 s` runs; CPU normalized across all logical processors; see [docs/VERIFICA.md](docs/VERIFICA.md) for raw Italian development notes):
+Sample measurements recorded during development on **Windows 11 x64, NVIDIA RTX 4070 Ti** at `74 px` diameter (`10 s` middle window of `15 s` runs; CPU normalized across all logical processors; see [docs/VERIFICA.md](docs/VERIFICA.md) for the historical `v0.1.0` verification notes):
 
 | Condition | CPU | Working Set | Private Bytes | Threads | Handles (start/end) | Frames |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -163,7 +163,6 @@ Output is written to `staging/` (`EventHorizon.exe`, portable ZIP, `SHA256SUMS.t
 
 ## Roadmap
 
-- Localize the built-in context menu, dialogs, and settings window to English (currently Italian).
 - Dedicated GUI sliders/controls alongside the TOML editor.
 - Dynamic resolution scaling and real GPU load adaptation.
 - Broad qualification across Windows 10, integrated GPUs, HDR composition, multi-monitor hotplug, and Explorer restarts.

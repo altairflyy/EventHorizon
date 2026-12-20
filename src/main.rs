@@ -196,14 +196,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 unsafe fn menu(h: HWND, s: &Settings) -> Result<usize> {
     let m = CreatePopupMenu()?;
     for (i, t) in [
-        "Apri cestino",
-        "Svuota cestino…",
-        "Proprietà",
-        "Impostazioni Event Horizon",
-        "Blocca posizione",
-        "Sospendi animazioni",
-        "Esporta diagnostica",
-        "Esci",
+        "Open Recycle Bin",
+        "Empty Recycle Bin…",
+        "Properties",
+        "Event Horizon Settings",
+        "Lock Position",
+        "Pause Animations",
+        "Export Diagnostics",
+        "Exit",
     ]
     .iter()
     .enumerate()
@@ -436,7 +436,7 @@ unsafe fn run() -> Result<()> {
     }
     if std::env::args().any(|a| a == "--restore-icons") {
         if let Err(e) = desktop::Desktop::recover() {
-            notice(&format!("Ripristino icone non riuscito: {e}"));
+            notice(&format!("Failed to restore icons: {e}"));
         }
         return Ok(());
     }
@@ -639,7 +639,7 @@ unsafe fn run() -> Result<()> {
                     post(h, CHANGE, 0);
                     if msg.lParam.0 != 0 {
                         notice(&format!(
-                            "Spostati e verificati: {v}. Non confermati o non elaborati: {}. Controlla il cestino.",
+                            "Moved and verified: {v}. Unconfirmed or unprocessed: {}. Check the Recycle Bin.",
                             msg.lParam.0
                         ));
                     }
@@ -704,7 +704,7 @@ unsafe fn run() -> Result<()> {
                             )
                             .is_ok()
                             {
-                                notice("Salvato diagnostic.txt accanto al programma.")
+                                notice("Saved diagnostic.txt next to the executable.")
                             }
                             Ok(())
                         }
@@ -712,7 +712,7 @@ unsafe fn run() -> Result<()> {
                         _ => Ok(()),
                     };
                     if let Err(e) = op {
-                        notice(&format!("Operazione non completata ({:?})", e.code()));
+                        notice(&format!("Operation failed ({:?})", e.code()));
                     }
                     post(h, CHECK, 0);
                 }
@@ -915,7 +915,7 @@ fn main() {
         if let Err(e) = result {
             let _ = std::fs::write(directory().join("failure.log"), format!("{e:?}"));
             if !std::env::args().any(|a| a.starts_with("--")) {
-                notice(&format!("Errore di Event Horizon: {e}"));
+                notice(&format!("Event Horizon error: {e}"));
             }
             std::process::exit(1)
         }

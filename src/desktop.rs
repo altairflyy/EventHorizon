@@ -301,7 +301,7 @@ fn journal_roundtrip() {
             kind: REG_EXPAND_SZ.0,
             data: vec![37, 0, 0, 0],
         }),
-        ours: Value::icon(std::path::Path::new("C:/cartella α/full.ico")),
+        ours: Value::icon(std::path::Path::new("C:/folder α/full.ico")),
     });
     let saved = Journal { changes: entries };
     let decoded: Journal = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();

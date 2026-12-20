@@ -140,7 +140,7 @@ impl Settings {
             unsafe {
                 windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
                     None,
-                    &windows::core::HSTRING::from(format!("Salvataggio non riuscito: {err}")),
+                    &windows::core::HSTRING::from(format!("Failed to save settings: {err}")),
                     windows::core::w!("Event Horizon"),
                     windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
                 );

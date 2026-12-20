@@ -88,7 +88,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                                 let _ = PostMessageW(Some(owner), WM_APP + 4, WPARAM(0), LPARAM(0));
                             }
                             Err(e) => {
-                                let text = wide(&format!("Configurazione non valida: {e}"));
+                                let text = wide(&format!("Invalid configuration: {e}"));
                                 let _ = MessageBoxW(
                                     Some(hwnd),
                                     PCWSTR(text.as_ptr()),
@@ -127,7 +127,7 @@ pub fn show(owner: HWND) {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("Event Horizon - Impostazioni"),
+            w!("Event Horizon - Settings"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             100,
             100,
@@ -189,7 +189,7 @@ pub fn show(owner: HWND) {
         let _ = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("BUTTON"),
-            w!("Applica"),
+            w!("Apply"),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             10,
             660,
@@ -200,7 +200,7 @@ pub fn show(owner: HWND) {
             Some(instance.into()),
             None,
         );
-        for (i, label) in ["Avvio automatico…", "Icone desktop…", "Predefiniti"]
+        for (i, label) in ["Auto-start…", "Desktop Icons…", "Defaults"]
             .iter()
             .enumerate()
         {
@@ -251,16 +251,16 @@ fn startup(h: HWND) {
         {
             MessageBoxW(
                 Some(h),
-                w!("Voce di avvio in uso o non leggibile. Nessuna modifica."),
+                w!("Startup entry is in use or unreadable. No changes were made."),
                 w!("Event Horizon"),
                 MB_OK,
             );
             return;
         }
         let prompt = if exists {
-            w!("Disattivare l’avvio automatico?")
+            w!("Disable auto-start on Windows sign-in?")
         } else {
-            w!("Avviare Event Horizon all’accesso a Windows?")
+            w!("Launch Event Horizon on Windows sign-in?")
         };
         if MessageBoxW(
             Some(h),
@@ -286,7 +286,7 @@ fn startup(h: HWND) {
         if res != ERROR_SUCCESS {
             MessageBoxW(
                 Some(h),
-                w!("Impossibile aggiornare la voce di avvio."),
+                w!("Failed to update the startup entry."),
                 w!("Event Horizon"),
                 MB_ICONERROR,
             );
