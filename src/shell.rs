@@ -250,17 +250,19 @@ impl IDropTarget_Impl for Target_Impl {
         &self,
         d: Ref<IDataObject>,
         k: MODIFIERKEYS_FLAGS,
-        _: &POINTL,
+        pt: &POINTL,
         e: *mut DROPEFFECT,
     ) -> Result<()> {
         self.1.set(unsafe {
             SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(d.ok()?).is_ok()
         });
-        self.signal(2, self.check(k, e)? as usize, 0);
+        self.DragOver(k, pt, e)?;
         Ok(())
     }
-    fn DragOver(&self, k: MODIFIERKEYS_FLAGS, _: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
-        self.check(k, e)?;
+    fn DragOver(&self, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+        let ok = self.check(k, e)?;
+        let packed = ((pt.x as u32 as u64) | ((pt.y as u32 as u64) << 32)) as isize;
+        self.signal(2, ok as usize, packed);
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {

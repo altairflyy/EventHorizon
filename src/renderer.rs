@@ -26,6 +26,7 @@ pub struct Renderer {
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
     view: Option<ID3D11RenderTargetView>,
+    capacity: u32,
     size: u32,
     raster: ID3D11RasterizerState,
 }
@@ -89,8 +90,8 @@ impl Renderer {
             let device = device.unwrap();
             let context = context.unwrap();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 1,
-                Height: 1,
+                Width: 512,
+                Height: 512,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 Stereo: false.into(),
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -137,7 +138,7 @@ impl Renderer {
             device.CreateRasterizerState(&raster_desc, Some(&mut raster))?;
             let mut constants = None;
             let buffer = D3D11_BUFFER_DESC {
-                ByteWidth: 64,
+                ByteWidth: 80,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 CPUAccessFlags: 0,
@@ -158,28 +159,44 @@ impl Renderer {
                 constants: constants.unwrap(),
                 view: None,
                 size: 1,
+                capacity: 512,
                 raster: raster.unwrap(),
             })
         }
     }
     pub fn draw(&mut self, size: u32, params: [f32; 16]) -> windows::core::Result<()> {
+        self.draw_interactive(size, params, [0.; 4])
+    }
+    pub fn draw_interactive(
+        &mut self,
+        size: u32,
+        base: [f32; 16],
+        interaction: [f32; 4],
+    ) -> windows::core::Result<()> {
+        let mut params = [0f32; 20];
+        params[..16].copy_from_slice(&base);
+        params[16..].copy_from_slice(&interaction);
         if size == 0 {
             return Ok(());
         }
         unsafe {
-            if self.size != size {
+            // The HWND clips the unused area. Retain the last presented surface
+            // across animation frames instead of discarding it on every pixel.
+            if size > self.capacity {
+                let capacity = size.div_ceil(256) * 256;
                 self.context
                     .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
                 self.view = None;
                 self.swap.ResizeBuffers(
                     0,
-                    size,
-                    size,
+                    capacity,
+                    capacity,
                     DXGI_FORMAT_UNKNOWN,
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
-                self.size = size;
+                self.capacity = capacity;
             }
+            self.size = size;
             if self.view.is_none() {
                 let texture: ID3D11Texture2D = self.swap.GetBuffer(0)?;
                 self.device
@@ -216,6 +233,9 @@ impl Renderer {
     /// Writes a BMP of the last parameters. Re-renders into the current back buffer
     /// before the copy because a flip-model back buffer is undefined after Present.
     pub fn snapshot(&self, path: &std::path::Path) -> windows::core::Result<()> {
+        self.export_frame(path, false)
+    }
+    fn export_frame(&self, path: &std::path::Path, transparent: bool) -> windows::core::Result<()> {
         unsafe {
             let texture: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -255,6 +275,8 @@ impl Renderer {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            desc.Width = self.size;
+            desc.Height = self.size;
             let bytes = (desc.Width as usize) * (desc.Height as usize) * 4;
             let mut bmp = Vec::with_capacity(54 + bytes);
             bmp.extend_from_slice(b"BM");
@@ -274,6 +296,14 @@ impl Renderer {
                 );
                 // Composite the premultiplied surface over a dark checkerboard for inspection.
                 for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                    if transparent {
+                        let a = pixel[3] as u32;
+                        for v in &pixel[..3] {
+                            bmp.push(((*v as u32 * 255 + a / 2) / a.max(1)).min(255) as u8);
+                        }
+                        bmp.push(pixel[3]);
+                        continue;
+                    }
                     let bg = if ((x / 16) + (y / 16)) % 2 == 0 {
                         36u16
                     } else {
@@ -373,6 +403,88 @@ mod gpu_preview_test {
             .unwrap();
             r.snapshot(&std::env::temp_dir().join("event-horizon-preview.bmp"))
                 .unwrap();
+            for (name, mass) in [("empty", 0.), ("full", 1.)] {
+                for size in [16, 24, 32, 48, 64, 96, 128, 256] {
+                    r.draw(
+                        size,
+                        [
+                            1.,
+                            mass,
+                            0.,
+                            0.,
+                            0.88 + mass * 0.45,
+                            1.,
+                            1.,
+                            1.,
+                            1.,
+                            1.,
+                            1.,
+                            255.,
+                            1.,
+                            0.49 + mass * 0.21,
+                            0.12 + mass * 0.25,
+                            0.,
+                        ],
+                    )
+                    .unwrap();
+                    r.export_frame(
+                        &std::path::PathBuf::from(format!("target/{name}-{size}.bmp")),
+                        true,
+                    )
+                    .unwrap();
+                }
+            }
+            let base = [
+                0., 0.06, 0., 0., 1., 1., 1., 1., 1., 1., 1., 255., 1., 0.55, 0.2, 0.,
+            ];
+            let out = std::path::Path::new("target/motion");
+            std::fs::create_dir_all(out).unwrap();
+            let mut pull = crate::model::Attraction::default();
+            let mut first = None;
+            for k in 0..96 {
+                let t = k as f32 / 30.;
+                let mut args = base;
+                args[0] = t;
+                let drag = (12..58).contains(&k);
+                if drag {
+                    pull.aim([0.88 - (t - 0.4) * 0.46, 0.42 - (t - 0.4) * 0.28]);
+                }
+                if k == 58 {
+                    pull.capture = 1.;
+                }
+                if k >= 58 {
+                    args[3] = (-2.2 * (k - 58) as f32 / 30.).exp();
+                }
+                let input = pull.step(1. / 30., drag);
+                let side = 512 - (k * 10i32 - 470).abs().min(464);
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    k * 2,
+                    30,
+                    side,
+                    side,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+                .unwrap();
+                r.draw_interactive(side as u32, args, input).unwrap();
+                let tex: ID3D11Texture2D = r.swap.GetBuffer(0).unwrap();
+                assert_eq!(first.get_or_insert(tex.clone()), &tex);
+                let probe = out.join("probe.bmp");
+                r.snapshot(&probe).unwrap();
+                let b = std::fs::read(probe).unwrap();
+                let mid = 54 + 4 * ((side / 2 * side + side / 2) as usize);
+                assert_eq!(&b[mid..mid + 3], &[0, 0, 0]);
+                assert!(
+                    b[54..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[0] > 120)
+                );
+                r.draw_interactive(288, args, input).unwrap();
+                r.snapshot(&out.join(format!("{k:03}.bmp"))).unwrap();
+            }
             drop(r);
             DestroyWindow(hwnd).unwrap();
             CoUninitialize();

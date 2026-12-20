@@ -29,6 +29,32 @@ pub fn growth(s: &Settings, (bytes, count): (u64, u64)) -> f32 {
     1.
 }
 #[derive(Default)]
+pub struct Attraction {
+    pub strength: f32,
+    pub point: [f32; 2],
+    pub goal: [f32; 2],
+    pub capture: f32,
+}
+impl Attraction {
+    pub fn aim(&mut self, point: [f32; 2]) {
+        if self.strength < 0.01 {
+            self.point = point;
+        }
+        self.goal = point;
+    }
+    pub fn step(&mut self, dt: f32, drag: bool) -> [f32; 4] {
+        let t = dt.clamp(0., 0.05);
+        for i in 0..2 {
+            self.point[i] += (self.goal[i] - self.point[i]) * (1. - (-24. * t).exp());
+        }
+        let proximity = 1. - self.point[0].hypot(self.point[1]).min(1.);
+        let desired = if drag { 0.65 + 0.35 * proximity } else { 0. };
+        self.strength += (desired - self.strength) * (1. - (-9. * t).exp());
+        self.capture = (self.capture - t * 1.6).max(0.);
+        [self.point[0], self.point[1], self.strength, self.capture]
+    }
+}
+#[derive(Default)]
 pub struct Motion {
     pub current: f32,
     pub target: f32,
@@ -104,4 +130,28 @@ mod tests {
         assert!((1. - m.current) < 0.001);
         assert_eq!(m.fps(false, true, &s, 50), 50)
     }
+}
+
+#[test]
+fn cancel_fades_without_capture() {
+    let mut a = Attraction::default();
+    a.aim([0.9, 0.]);
+    for _ in 0..30 {
+        a.step(1. / 60., true);
+    }
+    let edge = a.strength;
+    a.aim([0., 0.]);
+    for _ in 0..30 {
+        a.step(1. / 60., true);
+    }
+    assert!(a.strength > edge && edge > 0.6);
+    for _ in 0..45 {
+        a.step(1. / 60., false);
+    }
+    assert!(a.strength < 0.01 && a.capture == 0.);
+    a.capture = 1.;
+    for _ in 0..45 {
+        a.step(1. / 60., false);
+    }
+    assert_eq!(a.capture, 0.);
 }

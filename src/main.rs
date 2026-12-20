@@ -2,6 +2,7 @@
 // All Win32 callbacks run on the OLE STA. Forward work to the outer message
 // loop so modal Shell calls cannot reenter an outstanding mutable borrow.
 #![allow(unsafe_op_in_unsafe_fn)]
+mod desktop;
 use event_horizon::{
     model::*,
     renderer::Renderer,
@@ -18,7 +19,7 @@ use windows::{
     },
     core::{HSTRING, Result, w},
 };
-thread_local! {static WINDOW:Cell<HWND>=Cell::default();static LOCKED:Cell<bool>=const{Cell::new(false)};static TASK:Cell<u32>=const{Cell::new(0)};}
+thread_local! {static GRAB:Cell<Option<(i32,i32,bool)>>=const{Cell::new(None)};static WINDOW:Cell<HWND>=Cell::default();static LOCKED:Cell<bool>=const{Cell::new(false)};static TASK:Cell<u32>=const{Cell::new(0)};}
 const CHECK: u32 = WM_APP + 10;
 const CHANGE: u32 = WM_APP + 1;
 unsafe fn post(h: HWND, id: u32, v: usize) {
@@ -34,7 +35,11 @@ unsafe extern "system" fn visibility(
     _: u32,
 ) {
     if obj == 0 && !h.is_invalid() && GetAncestor(h, GA_ROOT) == h {
-        SetTimer(Some(WINDOW.get()), 2, 120, None);
+        if !GetPropW(h, w!("rustyfiles.DesktopCover")).is_invalid() {
+            post(WINDOW.get(), CHECK, 0);
+        } else {
+            SetTimer(Some(WINDOW.get()), 2, 120, None);
+        }
     }
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -44,6 +49,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as _),
         WM_MOUSEMOVE => {
+            if let Some((dx, dy, moved)) = GRAB.get() {
+                let mut p = POINT::default();
+                let mut rect = RECT::default();
+                if GetCursorPos(&mut p).is_ok() && GetWindowRect(h, &mut rect).is_ok() {
+                    let (x, y) = (p.x - dx, p.y - dy);
+                    if moved || (x - rect.left).abs() > 3 || (y - rect.top).abs() > 3 {
+                        GRAB.set(Some((dx, dy, true)));
+                        let _ = SetWindowPos(
+                            h,
+                            None,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
             let mut t = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as _,
                 dwFlags: TME_LEAVE,
@@ -56,20 +81,29 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         0x02a3 => post(h, WM_APP + 5, 0),
         WM_LBUTTONDBLCLK => post(h, WM_APP + 6, 1),
         WM_LBUTTONDOWN if !LOCKED.get() => {
-            let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_ok() && DragDetect(h, pt).as_bool() {
-                let _ = ReleaseCapture();
-                SendMessageW(
-                    h,
-                    WM_NCLBUTTONDOWN,
-                    Some(WPARAM(HTCAPTION as _)),
-                    Some(LPARAM(
-                        ((pt.y as u16 as usize) << 16 | pt.x as u16 as usize) as isize,
-                    )),
-                );
+            let mut p = POINT::default();
+            let mut rect = RECT::default();
+            if GetCursorPos(&mut p).is_ok() && GetWindowRect(h, &mut rect).is_ok() {
+                // Foreground ownership keeps capture across the circular window boundary.
+                let _ = SetForegroundWindow(h);
+                SetCapture(h);
+                GRAB.set(Some((p.x - rect.left, p.y - rect.top, false)));
+                post(h, WM_APP + 5, 1);
             }
         }
-        WM_EXITSIZEMOVE => post(h, WM_APP + 7, 0),
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_LBUTTONUP => {
+            if let Some((_, _, moved)) = GRAB.take() {
+                if GetCapture() == h {
+                    let _ = ReleaseCapture();
+                }
+                if moved {
+                    post(h, WM_APP + 7, 0);
+                } else {
+                    desktop_layer(h);
+                }
+                post(h, WM_APP + 5, 0);
+            }
+        }
         WM_RBUTTONUP | WM_CONTEXTMENU => post(h, WM_APP + 6, 0),
         WM_DISPLAYCHANGE | WM_DPICHANGED => post(h, WM_APP + 8, 0),
         WM_WTSSESSION_CHANGE => match w.0 {
@@ -127,6 +161,46 @@ unsafe fn menu(h: HWND, s: &Settings) -> Result<usize> {
     DestroyMenu(m)?;
     Ok(n as usize)
 }
+// A RustyFiles desktop is a normal top-level window. Place only our own
+// HWND immediately above the marked cover, below application windows.
+unsafe fn cover() -> Option<HWND> {
+    let mut after = None;
+    while let Ok(a) = FindWindowExW(None, after, w!("Zed::Window"), None) {
+        if IsWindowVisible(a).as_bool() && !GetPropW(a, w!("rustyfiles.DesktopCover")).is_invalid()
+        {
+            return Some(a);
+        }
+        after = Some(a);
+    }
+    None
+}
+unsafe fn desktop_layer(h: HWND) {
+    if GRAB.get().is_some() {
+        return;
+    }
+    let after = if let Some(c) = cover() {
+        let prev = GetWindow(c, GW_HWNDPREV).unwrap_or(HWND_TOP);
+        if prev == h {
+            return;
+        }
+        if !prev.is_invalid() && GetWindowLongW(prev, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+            HWND_TOP
+        } else {
+            prev
+        }
+    } else {
+        HWND_BOTTOM
+    };
+    let _ = SetWindowPos(
+        h,
+        Some(after),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+    );
+}
 unsafe fn position(h: HWND, s: &Settings, size: i32) -> Result<u32> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as _;
@@ -135,18 +209,34 @@ unsafe fn position(h: HWND, s: &Settings, size: i32) -> Result<u32> {
     let r = info.monitorInfo.rcWork;
     let x = s.x.clamp(r.left, (r.right - size).max(r.left));
     let y = s.y.clamp(r.top, (r.bottom - size).max(r.top));
+    let mut before = RECT::default();
+    GetWindowRect(h, &mut before)?;
+    let initial = !IsWindowVisible(h).as_bool();
+    let resized = before.right - before.left != size;
+    let flags = if initial {
+        SWP_SHOWWINDOW
+    } else if resized {
+        SWP_NOZORDER
+    } else {
+        SWP_NOSIZE
+    };
     SetWindowPos(
         h,
-        Some(HWND_BOTTOM),
+        None,
         x,
         y,
         size,
         size,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        SWP_NOACTIVATE | SWP_NOZORDER | flags,
     )?;
-    let region = CreateEllipticRgn(0, 0, size + 1, size + 1);
-    if SetWindowRgn(h, Some(region), true) == 0 {
-        let _ = DeleteObject(region.into());
+    if initial || !resized {
+        desktop_layer(h);
+    }
+    if initial || resized {
+        let region = CreateEllipticRgn(0, 0, size + 1, size + 1);
+        if SetWindowRgn(h, Some(region), false) == 0 {
+            let _ = DeleteObject(region.into());
+        }
     }
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as _,
@@ -174,7 +264,10 @@ unsafe fn covered(h: HWND, gaming: bool) -> bool {
             break;
         };
         next = a;
-        if !IsWindowVisible(a).as_bool() || IsIconic(a).as_bool() {
+        if !IsWindowVisible(a).as_bool()
+            || IsIconic(a).as_bool()
+            || !GetPropW(a, w!("rustyfiles.DesktopCover")).is_invalid()
+        {
             continue;
         }
         let mut b = RECT::default();
@@ -283,6 +376,12 @@ unsafe fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if std::env::args().any(|a| a == "--restore-icons") {
+        if let Err(e) = desktop::Desktop::recover() {
+            notice(&format!("Ripristino icone non riuscito: {e}"));
+        }
+        return Ok(());
+    }
     let instance = GetModuleHandleW(None)?;
     TASK.set(RegisterWindowMessageW(w!("TaskbarCreated")));
     RegisterClassW(&WNDCLASSW {
@@ -357,6 +456,7 @@ unsafe fn run() -> Result<()> {
     });
     let (mut blocked, mut hidden, mut hover, mut drag, mut size, mut fps) =
         (0u32, false, false, false, 0, u32::MAX);
+    let mut attraction = Attraction::default();
     let mut last = Instant::now();
     let mut msg = MSG::default();
     post(h, CHECK, 0);
@@ -364,6 +464,20 @@ unsafe fn run() -> Result<()> {
         settings::show(h);
     }
     let sample = std::env::args().any(|a| a == "--preview");
+    let _desktop = if s.replace_bin && std::env::args().skip(1).all(|a| a == "--settings") {
+        match desktop::Desktop::install() {
+            Ok(guard) => {
+                log.add("desktop_icons=installed".into());
+                Some(guard)
+            }
+            Err(e) => {
+                log.add(format!("desktop_icons_error={e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let force = std::env::args().any(|a| a == "--bench-visible");
     log.add(format!("force_render={force}"));
     if force || std::env::args().any(|a| a == "--benchmark") {
@@ -419,14 +533,38 @@ unsafe fn run() -> Result<()> {
                         post(h, CHANGE, 0);
                     }
                 }
+                if cover().is_some() {
+                    desktop_layer(h);
+                }
                 hidden = !force && covered(h, s.gaming);
                 redraw = size == 0 || (fps == 0 && !s.paused);
             }
             (WM_TIMER, 1) => redraw = true,
             (WM_TIMER, _) => continue,
             _ => match m - WM_APP {
-                2 => drag = v != 0,
+                2 => {
+                    let accepted = v != 0;
+                    if accepted {
+                        let packed = msg.lParam.0 as u64;
+                        let mut pt = POINT {
+                            x: packed as i32,
+                            y: (packed >> 32) as i32,
+                        };
+                        if ScreenToClient(h, &mut pt).as_bool() {
+                            let scale = 2. / size.max(1) as f32;
+                            attraction.aim([pt.x as f32 * scale - 1., 1. - pt.y as f32 * scale]);
+                        }
+                    }
+                    if drag != accepted {
+                        redraw = true;
+                        drag = accepted;
+                    }
+                }
                 3 => {
+                    if v > 0 {
+                        attraction.capture = 1.;
+                        redraw = true;
+                    }
                     log.add(format!("drop confirmed={v} remaining={}", msg.lParam.0));
                     post(h, CHANGE, 0);
                     if msg.lParam.0 != 0 {
@@ -503,6 +641,8 @@ unsafe fn run() -> Result<()> {
                     s.y = r.top;
                     s.save();
                     hz = position(h, &s, size.max(1))?;
+                    redraw = true;
+                    SetTimer(Some(h), 2, 90, None);
                     post(h, CHECK, 0);
                 }
                 8 => {
@@ -538,13 +678,14 @@ unsafe fn run() -> Result<()> {
                 ((s.min + motion.current * (s.max - s.min)) * GetDpiForWindow(h) as f32 / 96.)
                     .round() as i32
             };
-            if next != size {
+            if next != size && GRAB.get().is_none() {
                 size = next;
                 hz = position(h, &s, size)?;
                 if log.level >= 2 {
                     log.add(format!("size={size} hz={hz} z=bottom"));
                 }
             }
+            let input = attraction.step(if s.paused { 0. } else { dt }, drag);
             let [r, g, b] = s.color;
             let args = [
                 motion.time,
@@ -562,14 +703,14 @@ unsafe fn run() -> Result<()> {
                 r,
                 g,
                 b,
-                s.debug as u8 as f32 + 2. * drag as u8 as f32,
+                s.debug as u8 as f32,
             ];
             let begin = Instant::now();
-            if let Err(e) = gpu.draw(size as u32, args) {
+            if let Err(e) = gpu.draw_interactive(size as u32, args, input) {
                 log.add(format!("device_error={:?}", e.code()));
                 drop(gpu);
                 gpu = Renderer::new(h, "auto")?;
-                gpu.draw(size as u32, args)?;
+                gpu.draw_interactive(size as u32, args, input)?;
                 log.add("recovered".into());
             }
             if sample {
@@ -588,7 +729,16 @@ unsafe fn run() -> Result<()> {
                 ));
             }
         }
-        let rate = motion.fps(stopped, hover || drag, &s, hz);
+        let rate = motion.fps(
+            stopped,
+            hover
+                || drag
+                || GRAB.get().is_some()
+                || attraction.strength > 0.01
+                || attraction.capture > 0.,
+            &s,
+            hz,
+        );
         if rate != fps {
             fps = rate;
             let _ = KillTimer(Some(h), 1);
