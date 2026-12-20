@@ -19,9 +19,51 @@ use windows::{
     },
     core::{HSTRING, Result, w},
 };
-thread_local! {static GRAB:Cell<Option<(i32,i32,bool)>>=const{Cell::new(None)};static WINDOW:Cell<HWND>=Cell::default();static LOCKED:Cell<bool>=const{Cell::new(false)};static TASK:Cell<u32>=const{Cell::new(0)};}
+thread_local! {
+    static GRAB: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) };
+    static WINDOW: Cell<HWND> = Cell::default();
+    static LOCKED: Cell<bool> = const { Cell::new(false) };
+    static HOVERING: Cell<bool> = const { Cell::new(false) };
+    static TASK: Cell<u32> = const { Cell::new(0) };
+}
 const CHECK: u32 = WM_APP + 10;
 const CHANGE: u32 = WM_APP + 1;
+const SHELL_PROGMAN: [u16; 7] = [
+    b'P' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b'g' as u16,
+    b'm' as u16,
+    b'a' as u16,
+    b'n' as u16,
+];
+const SHELL_WORKERW: [u16; 7] = [
+    b'W' as u16,
+    b'o' as u16,
+    b'r' as u16,
+    b'k' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'W' as u16,
+];
+const SHELL_TRAYWND: [u16; 13] = [
+    b'S' as u16,
+    b'h' as u16,
+    b'e' as u16,
+    b'l' as u16,
+    b'l' as u16,
+    b'_' as u16,
+    b'T' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'y' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+];
+fn is_shell_class(name: &[u16]) -> bool {
+    name == SHELL_PROGMAN || name == SHELL_WORKERW || name == SHELL_TRAYWND
+}
 unsafe fn post(h: HWND, id: u32, v: usize) {
     let _ = PostMessageW(Some(h), id, WPARAM(v), LPARAM(0));
 }
@@ -34,11 +76,15 @@ unsafe extern "system" fn visibility(
     _: u32,
     _: u32,
 ) {
-    if obj == 0 && !h.is_invalid() && GetAncestor(h, GA_ROOT) == h {
+    let target = WINDOW.get();
+    if target.is_invalid() || obj != 0 || h.is_invalid() || h == target {
+        return;
+    }
+    if GetAncestor(h, GA_ROOT) == h {
         if !GetPropW(h, w!("rustyfiles.DesktopCover")).is_invalid() {
-            post(WINDOW.get(), CHECK, 0);
+            post(target, CHECK, 0);
         } else {
-            SetTimer(Some(WINDOW.get()), 2, 120, None);
+            SetTimer(Some(target), 2, 120, None);
         }
     }
 }
@@ -69,16 +115,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 return LRESULT(0);
             }
-            let mut t = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as _,
-                dwFlags: TME_LEAVE,
-                hwndTrack: h,
-                ..Default::default()
-            };
-            let _ = TrackMouseEvent(&mut t);
-            post(h, WM_APP + 5, 1);
+            if !HOVERING.replace(true) {
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    ..Default::default()
+                };
+                let _ = TrackMouseEvent(&mut t);
+                post(h, WM_APP + 5, 1);
+            }
         }
-        0x02a3 => post(h, WM_APP + 5, 0),
+        0x02a3 => {
+            if HOVERING.replace(false) {
+                post(h, WM_APP + 5, 0);
+            }
+        }
         WM_LBUTTONDBLCLK => post(h, WM_APP + 6, 1),
         WM_LBUTTONDOWN if !LOCKED.get() => {
             let mut p = POINT::default();
@@ -88,7 +140,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let _ = SetForegroundWindow(h);
                 SetCapture(h);
                 GRAB.set(Some((p.x - rect.left, p.y - rect.top, false)));
-                post(h, WM_APP + 5, 1);
+                if !HOVERING.replace(true) {
+                    post(h, WM_APP + 5, 1);
+                }
             }
         }
         WM_CAPTURECHANGED | WM_CANCELMODE | WM_LBUTTONUP => {
@@ -101,6 +155,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 } else {
                     desktop_layer(h);
                 }
+                HOVERING.set(false);
                 post(h, WM_APP + 5, 0);
             }
         }
@@ -281,10 +336,7 @@ unsafe fn covered(h: HWND, gaming: bool) -> bool {
         }
         let mut class = [0; 64];
         let n = GetClassNameW(a, &mut class);
-        if matches!(
-            String::from_utf16_lossy(&class[..n as usize]).as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd"
-        ) {
+        if n > 0 && is_shell_class(&class[..n as usize]) {
             continue;
         }
         let mut cloak = 0u32;
@@ -454,8 +506,8 @@ unsafe fn run() -> Result<()> {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     });
-    let (mut blocked, mut hidden, mut hover, mut drag, mut size, mut fps) =
-        (0u32, false, false, false, 0, u32::MAX);
+    let (mut blocked, mut hidden, mut hover, mut drag, mut size, mut needs_resize, mut fps) =
+        (0u32, false, false, false, 0, true, u32::MAX);
     let mut attraction = Attraction::default();
     let mut last = Instant::now();
     let mut msg = MSG::default();
@@ -584,7 +636,7 @@ unsafe fn run() -> Result<()> {
                     LOCKED.set(s.locked);
                     log.level = s.log_level;
                     motion.target = growth(&s, stats);
-                    size = 0;
+                    needs_resize = true;
                     redraw = true;
                     post(h, CHECK, 0);
                 }
@@ -646,7 +698,7 @@ unsafe fn run() -> Result<()> {
                     post(h, CHECK, 0);
                 }
                 8 => {
-                    size = 0;
+                    needs_resize = true;
                     redraw = true;
                     post(h, CHECK, 0);
                 }
@@ -655,7 +707,7 @@ unsafe fn run() -> Result<()> {
                     guard = shell::register(h)?;
                     post(h, CHANGE, 0);
                     post(h, CHECK, 0);
-                    size = 0;
+                    needs_resize = true;
                     redraw = true;
                     log.add("explorer_restart".into());
                 }
@@ -678,13 +730,15 @@ unsafe fn run() -> Result<()> {
                 ((s.min + motion.current * (s.max - s.min)) * GetDpiForWindow(h) as f32 / 96.)
                     .round() as i32
             };
-            if next != size && GRAB.get().is_none() {
-                size = next;
+            if (next != size || needs_resize) && GRAB.get().is_none() {
+                size = next.max(1);
+                needs_resize = false;
                 hz = position(h, &s, size)?;
                 if log.level >= 2 {
                     log.add(format!("size={size} hz={hz} z=bottom"));
                 }
             }
+            let draw_size = if size > 0 { size } else { next.max(1) };
             let input = attraction.step(if s.paused { 0. } else { dt }, drag);
             let [r, g, b] = s.color;
             let args = [
@@ -706,11 +760,11 @@ unsafe fn run() -> Result<()> {
                 s.debug as u8 as f32,
             ];
             let begin = Instant::now();
-            if let Err(e) = gpu.draw_interactive(size as u32, args, input) {
+            if let Err(e) = gpu.draw_interactive(draw_size as u32, args, input) {
                 log.add(format!("device_error={:?}", e.code()));
                 drop(gpu);
                 gpu = Renderer::new(h, "auto")?;
-                gpu.draw_interactive(size as u32, args, input)?;
+                gpu.draw_interactive(draw_size as u32, args, input)?;
                 log.add("recovered".into());
             }
             if sample {
@@ -753,7 +807,9 @@ unsafe fn run() -> Result<()> {
     }
     log.summary();
     for hook in hooks {
-        let _ = UnhookWinEvent(hook);
+        if !hook.is_invalid() {
+            let _ = UnhookWinEvent(hook);
+        }
     }
     if let Some(p) = power {
         let _ = UnregisterPowerSettingNotification(p);
@@ -775,5 +831,24 @@ fn main() {
             std::process::exit(1)
         }
         OleUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod shell_class_tests {
+    use super::is_shell_class;
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn matches_expected_shell_classes_without_alloc() {
+        assert!(is_shell_class(&utf16("Progman")));
+        assert!(is_shell_class(&utf16("WorkerW")));
+        assert!(is_shell_class(&utf16("Shell_TrayWnd")));
+        assert!(!is_shell_class(&utf16("Notepad")));
+        assert!(!is_shell_class(&utf16("Progman2")));
+        assert!(!is_shell_class(&[]));
     }
 }

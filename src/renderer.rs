@@ -25,13 +25,24 @@ pub struct Renderer {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
-    view: Option<ID3D11RenderTargetView>,
+    view: [Option<ID3D11RenderTargetView>; 1],
     capacity: u32,
     size: u32,
     raster: ID3D11RasterizerState,
 }
 
 impl Renderer {
+    unsafe fn bind_pipeline(&self) {
+        unsafe {
+            self.context.RSSetState(&self.raster);
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.vertex, None);
+            self.context.PSSetShader(&self.pixel, None);
+            let cb = [Some(self.constants.clone())];
+            self.context.PSSetConstantBuffers(0, Some(&cb));
+        }
+    }
     pub fn new(hwnd: HWND, gpu: &str) -> windows::core::Result<Self> {
         // COM interfaces and GPU resources are owned by this renderer; all pointers passed to
         // D3D are valid for the duration of their calls and the HWND is owned by the caller.
@@ -146,7 +157,7 @@ impl Renderer {
                 StructureByteStride: 0,
             };
             device.CreateBuffer(&buffer, None, Some(&mut constants))?;
-            Ok(Self {
+            let renderer = Self {
                 name,
                 device,
                 context,
@@ -157,11 +168,13 @@ impl Renderer {
                 vertex: vertex.unwrap(),
                 pixel: pixel.unwrap(),
                 constants: constants.unwrap(),
-                view: None,
+                view: [None],
                 size: 1,
                 capacity: 512,
                 raster: raster.unwrap(),
-            })
+            };
+            renderer.bind_pipeline();
+            Ok(renderer)
         }
     }
     pub fn draw(&mut self, size: u32, params: [f32; 16]) -> windows::core::Result<()> {
@@ -186,7 +199,7 @@ impl Renderer {
                 let capacity = size.div_ceil(256) * 256;
                 self.context
                     .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-                self.view = None;
+                self.view = [None];
                 self.swap.ResizeBuffers(
                     0,
                     capacity,
@@ -197,15 +210,15 @@ impl Renderer {
                 self.capacity = capacity;
             }
             self.size = size;
-            if self.view.is_none() {
+            if self.view[0].is_none() {
                 let texture: ID3D11Texture2D = self.swap.GetBuffer(0)?;
                 self.device
-                    .CreateRenderTargetView(&texture, None, Some(&mut self.view))?;
+                    .CreateRenderTargetView(&texture, None, Some(&mut self.view[0]))?;
             }
-            let view = self.view.as_ref().unwrap().clone();
-            self.context.ClearRenderTargetView(&view, &[0.0; 4]);
+            let view = self.view[0].as_ref().unwrap();
+            self.context.ClearRenderTargetView(view, &[0.0; 4]);
             self.context
-                .OMSetRenderTargets(Some(&[Some(view)]), None::<&ID3D11DepthStencilView>);
+                .OMSetRenderTargets(Some(&self.view), None::<&ID3D11DepthStencilView>);
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 TopLeftX: 0.,
                 TopLeftY: 0.,
@@ -214,15 +227,8 @@ impl Renderer {
                 MinDepth: 0.,
                 MaxDepth: 1.,
             }]));
-            self.context.RSSetState(&self.raster);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.vertex, None);
-            self.context.PSSetShader(&self.pixel, None);
             self.context
                 .UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             self.context.Draw(3, 0);
             self.context
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);

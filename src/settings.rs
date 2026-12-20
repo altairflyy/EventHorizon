@@ -118,6 +118,16 @@ impl Settings {
         }
         self.fps = self.fps.clamp(1, 240);
         self.log_level = self.log_level.min(4);
+        let trimmed = self.gpu.trim();
+        let mut end = trimmed.len().min(128);
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.gpu = if end == 0 {
+            d.gpu
+        } else {
+            trimmed[..end].to_owned()
+        };
         self
     }
     pub fn save(&self) {
@@ -133,12 +143,25 @@ impl Settings {
         }
     }
     fn persist(&self) -> std::io::Result<()> {
+        use std::io::Write;
         let path = Self::path().ok_or(std::io::ErrorKind::NotFound)?;
         let tmp = path.with_extension("toml.tmp");
         let data =
             toml::to_string_pretty(&self.clone().validated()).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, path)
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -164,10 +187,21 @@ mod tests {
         let s = Settings {
             min: f32::NAN,
             fps: 0,
+            gpu: format!("  {}  ", "x".repeat(300)),
             ..Settings::default()
         };
         let s = s.validated();
         assert!(s.min.is_finite());
         assert_eq!(s.fps, 1);
+        assert_eq!(s.gpu.len(), 128);
+        assert_eq!(
+            Settings {
+                gpu: "   ".into(),
+                ..Settings::default()
+            }
+            .validated()
+            .gpu,
+            "auto"
+        );
     }
 }

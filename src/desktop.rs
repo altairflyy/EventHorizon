@@ -152,8 +152,9 @@ impl Desktop {
         file.sync_all()?;
         drop(file);
         // Publish only a fully written recovery record, without replacing an existing one.
-        fs::hard_link(&tmp, &journal)?;
-        let _ = fs::remove_file(tmp);
+        let link = fs::hard_link(&tmp, &journal);
+        let _ = fs::remove_file(&tmp);
+        link?;
         let guard = Self {
             journal,
             changes: saved.changes,
@@ -214,28 +215,45 @@ fn refresh() {
     }
 }
 
-// RustyFiles caches the bin until a state or scale change. Its live size
-// protocol reloads the images without editing settings or restarting the host.
-fn refresh_dock(pid: u32) -> io::Result<()> {
-    let dir = PathBuf::from(std::env::var_os("APPDATA").ok_or(io::ErrorKind::NotFound)?);
-    let settings = fs::read_to_string(dir.join(r"rustyfiles\settings.toml"))?;
+fn parse_dock_size(settings: &str) -> io::Result<Option<u32>> {
     let Some(raw) = settings
         .lines()
-        .find_map(|s| s.strip_prefix("dock_size = "))
+        .find_map(|s| s.trim_start().strip_prefix("dock_size = "))
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let size = match raw.trim_matches('"') {
+    let clean = raw
+        .split('#')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_matches('"');
+    let size = match clean {
         "small" => 850,
         "medium" => 1000,
         "large" => 1200,
         "xlarge" => 1400,
         n => (n.parse::<f32>().map_err(io::Error::other)? * 1000.).round() as u32,
     };
-    if !(500..=1500).contains(&size) {
-        return Ok(());
+    if (500..=1500).contains(&size) {
+        Ok(Some(size))
+    } else {
+        Ok(None)
     }
+}
+
+// RustyFiles caches the bin until a state or scale change. Its live size
+// protocol reloads the images without editing settings or restarting the host.
+fn refresh_dock(pid: u32) -> io::Result<()> {
+    let dir = PathBuf::from(std::env::var_os("APPDATA").ok_or(io::ErrorKind::NotFound)?);
+    let settings = fs::read_to_string(dir.join(r"rustyfiles\settings.toml"))?;
+    let Some(size) = parse_dock_size(&settings)? else {
+        return Ok(());
+    };
     let user = std::env::var("USERNAME").map_err(io::Error::other)?;
+    if user.is_empty() || user.contains(['\\', '/', '\0']) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let path = format!(r"\\.\pipe\rustyfiles-dock-{user}");
     let send = |value: u32| -> io::Result<()> {
         let mut pipe = fs::OpenOptions::new()
@@ -263,6 +281,17 @@ fn refresh_dock(pid: u32) -> io::Result<()> {
         }
     }
     Err(io::ErrorKind::BrokenPipe.into())
+}
+
+#[test]
+fn parses_dock_sizes_safely() {
+    assert_eq!(parse_dock_size("dock_size = \"small\"").unwrap(), Some(850));
+    assert_eq!(
+        parse_dock_size("dock_size = 1.25 # custom").unwrap(),
+        Some(1250)
+    );
+    assert_eq!(parse_dock_size("dock_size = 0.2").unwrap(), None);
+    assert_eq!(parse_dock_size("unrelated = 1").unwrap(), None);
 }
 
 #[test]

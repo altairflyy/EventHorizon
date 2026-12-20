@@ -179,6 +179,20 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
 }
+fn is_safe_fixed_drive_path(wide: &[u16]) -> bool {
+    if wide.len() < 4 || wide[1] != b':' as u16 || wide[2] != b'\\' as u16 {
+        return false;
+    }
+    let drive = wide[0];
+    if !((b'A' as u16..=b'Z' as u16).contains(&drive)
+        || (b'a' as u16..=b'z' as u16).contains(&drive))
+    {
+        return false;
+    }
+    // Reject embedded NULs or control characters.
+    !wide.iter().any(|&c| c < 0x20)
+}
+
 // Only local filesystem objects on fixed drives. Reject roots and links.
 // Shell owns confirmation policy. Never retry a failed operation as a delete.
 fn recycle(item: &IShellItem, hwnd: HWND) -> Result<bool> {
@@ -187,9 +201,8 @@ fn recycle(item: &IShellItem, hwnd: HWND) -> Result<bool> {
         let path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
         let s = path.as_wide().to_vec();
         CoTaskMemFree(Some(path.0.cast()));
-        if s.len() < 4
-            || s[1..3] != [58, 92]
-            || GetDriveTypeW(PCWSTR([s[0], 58, 92, 0].as_ptr())) != 3
+        if !is_safe_fixed_drive_path(&s)
+            || GetDriveTypeW(PCWSTR([s[0], b':' as u16, b'\\' as u16, 0].as_ptr())) != 3
         /* DRIVE_FIXED */
         {
             return Err(E_ACCESSDENIED.into());
@@ -197,11 +210,14 @@ fn recycle(item: &IShellItem, hwnd: HWND) -> Result<bool> {
         let mut path = s;
         path.push(0);
         for i in 3..path.len() {
-            if path[i] == 92 || path[i] == 0 {
+            if path[i] == b'\\' as u16 || path[i] == 0 {
                 let ch = path[i];
                 path[i] = 0;
                 let a = GetFileAttributesW(PCWSTR(path.as_ptr()));
                 path[i] = ch;
+                if a == INVALID_FILE_ATTRIBUTES {
+                    return Err(Error::from_thread());
+                }
                 if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
                     return Err(E_ACCESSDENIED.into());
                 }
@@ -310,7 +326,9 @@ impl Drop for Guard {
     fn drop(&mut self) {
         unsafe {
             let _ = RevokeDragDrop(self.0);
-            let _ = SHChangeNotifyDeregister(self.1);
+            if self.1 != 0 {
+                let _ = SHChangeNotifyDeregister(self.1);
+            }
         }
     }
 }
@@ -339,6 +357,26 @@ pub fn register(h: HWND) -> Result<Guard> {
         Ok(guard)
     }
 }
+#[cfg(test)]
+mod path_tests {
+    use super::is_safe_fixed_drive_path;
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn validates_fixed_drive_paths() {
+        assert!(is_safe_fixed_drive_path(&utf16(r"C:\temp\file.txt")));
+        assert!(is_safe_fixed_drive_path(&utf16(r"d:\a")));
+        assert!(!is_safe_fixed_drive_path(&utf16(r"C:\")));
+        assert!(!is_safe_fixed_drive_path(&utf16(r"\\?\C:\temp\file.txt")));
+        assert!(!is_safe_fixed_drive_path(&utf16(r"\\server\share\file")));
+        assert!(!is_safe_fixed_drive_path(&utf16(r"1:\temp\file.txt")));
+        assert!(!is_safe_fixed_drive_path(&utf16("C:\\temp\\bad\0name")));
+    }
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "moves one generated temporary file to the native bin"]
