@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/altairflyy/EventHorizon/releases/tag/v0.2.1">
+  <a href="https://github.com/altairflyy/EventHorizon/releases/tag/v0.3.0">
     <img src="https://img.shields.io/github/v/release/altairflyy/EventHorizon?include_prereleases&style=flat-square&color=d98a36&label=release" alt="Latest release" />
   </a>
   <a href="https://github.com/altairflyy/EventHorizon/actions/workflows/windows.yml">
@@ -22,11 +22,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon.exe">
-    <img src="https://img.shields.io/badge/Download-EventHorizon.exe%20(v0.2.1)-d98a36?style=for-the-badge" alt="Download EventHorizon.exe v0.2.1" />
+  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon.exe">
+    <img src="https://img.shields.io/badge/Download-EventHorizon.exe%20(v0.3.0)-d98a36?style=for-the-badge" alt="Download EventHorizon.exe v0.3.0" />
   </a>
   &nbsp;
-  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon-v0.2.1-windows-x64-portable.zip">
+  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon-v0.3.0-windows-x64-portable.zip">
     <img src="https://img.shields.io/badge/Portable%20ZIP-Windows%20x64-2b3137?style=for-the-badge" alt="Download portable ZIP" />
   </a>
 </p>
@@ -43,7 +43,8 @@
 
 **Event Horizon** is a lightweight, native Rust desktop utility for Windows x64 that renders a real-time procedural black hole directly on your desktop and wires it to the Windows Recycle Bin.
 
-- **Real-time procedural HLSL shader** — gravitationally lensed accretion disk, orbiting plasma filaments, Doppler beaming, photon ring, analytic glow, and orbiting sparks rendered via Direct3D 11 and DirectComposition with premultiplied alpha.
+- **Real-time procedural HLSL shader (precompiled via `fxc.exe`)** — gravitationally lensed accretion disk, orbiting plasma filaments, ambient inward tidal pull, Doppler beaming, photon ring, analytic glow, and orbiting sparks rendered via Direct3D 11 and DirectComposition with premultiplied alpha. No `d3dcompiler_47.dll` loaded at runtime.
+- **Live desktop refraction & gravitational lensing** — optionally bends and swirls the desktop area immediately around the black hole in real time via GPU-to-GPU `IDXGIOutputDuplication` (`BitBlt` fallback) with `WDA_EXCLUDEFROMCAPTURE`, subtle chromatic dispersion, and horizon redshift. Disable anytime with `refraction = false`.
 - **Dynamic mass scaling** — grows smoothly from `48 px` to `512 px` (configurable) on a logarithmic scale based on Recycle Bin size and item count.
 - **Interactive gravitational pull** — dragging local files over the horizon triggers pointer-locked Archimedean inflow streams, followed by a capture shockwave on confirmed recycle.
 - **Recycle-only Shell operations** — uses native `IFileOperation` with `FOFX_RECYCLEONDELETE` and explicitly vetoes permanent deletion.
@@ -60,9 +61,15 @@
   <sub><em>All five frames are exported directly from the application's Direct3D 11 hardware renderer using controlled test states (zero mockups).</em></sub>
 </p>
 
+<p align="center">
+  <img src="assets/previews/refraction.png" alt="Live gravitational lensing refraction over a synthetic high-contrast grid" width="320" />
+  <br />
+  <sub><em>Live refraction & frame-dragging shader pass over a synthetic test grid (GPU output).</em></sub>
+</p>
+
 ## Download & Getting Started
 
-1. Download **[EventHorizon.exe](https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon.exe)** or **[EventHorizon-v0.2.1-windows-x64-portable.zip](https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon-v0.2.1-windows-x64-portable.zip)** from the [v0.2.1 release](https://github.com/altairflyy/EventHorizon/releases/tag/v0.2.1).
+1. Download **[EventHorizon.exe](https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon.exe)** or **[EventHorizon-v0.3.0-windows-x64-portable.zip](https://github.com/altairflyy/EventHorizon/releases/download/v0.3.0/EventHorizon-v0.3.0-windows-x64-portable.zip)** from the [v0.3.0 release](https://github.com/altairflyy/EventHorizon/releases/tag/v0.3.0).
 2. Place the executable in a writable folder (so it can store `event-horizon.toml` and optional logs alongside itself).
 3. Double-click `EventHorizon.exe` — no installer, no console window, no admin prompt.
 4. Drag files from Windows Explorer onto the black hole to recycle them, double-click to open the Recycle Bin, or right-click to access menu actions (Open, Empty, Properties, Settings, Lock Position, Pause Animations, Export Diagnostics, Exit).
@@ -120,6 +127,7 @@ Settings live in `event-horizon.toml` next to `EventHorizon.exe` and can be edit
 | `capacity` | `0.0` | Optional manual capacity in bytes (`0` uses `b0`). |
 | `sensitivity` | `1.0` | Global growth multiplier. |
 | `brightness`, `rotation`, `particles`, `bloom`, `lens`, `opacity`, `quality` | `1.0` | Shader visual tuning parameters (`opacity` clamped to `0.1..=1.0`). |
+| `refraction` / `refraction_strength` | `true` / `1.0` | Toggle live desktop lensing and scale distortion strength (`0.0..=3.0`). |
 | `effects` | `255.0` | Feature bitmask controlling shader layers. |
 | `color` | `[1.0, 0.55, 0.2]` | RGB tint for the accretion disk plasma. |
 | `gpu` | `"auto"` | `"auto"`, `"eco"`, `"integrated"`, `"dedicated"`, or adapter name substring. |
@@ -132,12 +140,13 @@ Settings live in `event-horizon.toml` next to `EventHorizon.exe` and can be edit
 
 - **No permanent deletion:** Drop operations enforce `FOFX_RECYCLEONDELETE`, veto any item lacking the recycle flag in `PreDeleteItem`, verify results in `PostDeleteItem`, and return `DROPEFFECT_NONE` so Explorer never performs a second delete. Shift/Ctrl drops are rejected.
 - **Reversible Registry journal:** Prior per-user icon values (including `REG_EXPAND_SZ` raw bytes) are saved atomically to `%LOCALAPPDATA%\EventHorizon\restore.toml` before replacement and restored on clean exit.
+- **Local-only live refraction:** When `refraction = true`, Event Horizon reads only the circumscribed desktop patch in memory (never written to disk, logged, or transmitted) using `WDA_EXCLUDEFROMCAPTURE` so the widget does not capture itself. Set `refraction = false` to disable screen capture completely.
 - **Zero telemetry or network access:** Everything runs strictly locally; diagnostic exports (`diagnostic.txt`) are created only when explicitly triggered.
 - **Explicit startup consent:** Auto-start modifies only the current user's `Run` key for `EventHorizon` after confirmation.
 
 ## Building from Source & Troubleshooting
 
-Prerequisites: Rust stable toolchain (MSVC target) and the Windows SDK (`rc.exe` is used by `build.rs` to embed the icon, `VERSIONINFO`, and manifest).
+Prerequisites: Rust stable toolchain (MSVC target) and the Windows SDK (`fxc.exe` and `rc.exe` are used by `build.rs` to precompile HLSL shaders and embed the icon, `VERSIONINFO`, and manifest).
 
 ```powershell
 git clone https://github.com/altairflyy/EventHorizon.git

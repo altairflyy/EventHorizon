@@ -4,6 +4,22 @@ All notable changes to **Event Horizon** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- Live circumscribed gravitational lensing and desktop refraction (`refraction = true`, `refraction_strength = 1.0` in `event-horizon.toml`), using `WDA_EXCLUDEFROMCAPTURE` to avoid feedback loops.
+- GPU-to-GPU desktop capture via `IDXGIOutputDuplication` with a cached monitor texture and automatic `BitBlt` fallback (multi-monitor aware, edge-clamped, released immediately when hidden or disabled).
+- Ambient inward tidal inflow filaments, frame-dragging swirl, subtle chromatic dispersion, horizon redshift darkening, and Einstein caustic shimmer in `src/blackhole.hlsl`.
+- Coalesced immediate redraw on window drag (`WM_APP + 11`) so the lensing zone follows the cursor without stutter.
+- Synthetic high-contrast grid lensing preview check inside `hardware_preview` (`target/refraction-preview.bmp`).
+
+### Changed
+- Precompiled `src/blackhole.hlsl` at build time using Windows SDK `fxc.exe` (`build.rs`) and removed `Win32_Graphics_Direct3D_Fxc` / `d3dcompiler_47.dll` (`4.50 MiB`) from runtime imports.
+- Removed redundant per-frame `ClearRenderTargetView` (clears only when allocating/resizing back buffers).
+- Called `IDXGIDevice3::Trim()` and released the backdrop capture cache whenever hidden or blocked.
+- Dropped global `EVENT_OBJECT_LOCATIONCHANGE` from the WinEvent hook and added `CHECK_QUEUED` debounce to reduce background wake-ups.
+- Kept live refraction smoothly paced (`s.fps.min(30)` idle, `60 FPS` on hover/drag/move unless paused, hidden, or in `eco` mode).
+
 ## [0.2.1] - 2026-12-20
 
 ### Fixed
