@@ -1,4 +1,7 @@
-cbuffer Params : register(b0) { float4 p0; float4 p1; float4 p2; float4 p3; float4 pull; }
+cbuffer Params : register(b0) { float4 p0; float4 p1; float4 p2; float4 p3; float4 pull; float4 refract; }
+Texture2D<float4> backdrop : register(t0);
+SamplerState backdropSampler : register(s0);
+
 struct V { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) { V o; float2 q=float2((id<<1)&2,id&2); o.uv=q*2-1; o.pos=float4(o.uv,0,1); return o; }
 float hash(float n) { return frac(sin(n)*43758.5453); }
@@ -25,6 +28,7 @@ float plasma(float radius,float2 dir,float spin,float detail) {
  }
  return outVal;
 }
+
 float4 ps(V i) : SV_TARGET {
  float2 q=mul(float2x2(.992,-.126,.126,.992),i.uv);
  float time=p0.x, m=saturate(p0.y), hover=p0.z, burst=p0.w;
@@ -66,6 +70,20 @@ float4 ps(V i) : SV_TARGET {
  }}
  float wave=burst<0?1+burst:burst;
  float flare=abs(burst)*gauss((r-(h+.54*wave))/.044)*(.2+noise(q*35+time))*flag(flags,64);
+
+ // Ambient inward tidal inflow filaments so the singularity visibly pulls matter in
+ // even when idle, intensifying strongly on hover, drag, or capture.
+ float ambientPull=0;
+ float polar0=atan2(q.y,q.x);
+ float inflowGate=smoothstep(h,h+.04,r)*(1-smoothstep(.66,.95,r));
+ if(inflowGate>.001 && p2.z>.15){
+  float radialT=saturate((.94-r)/max(.05,.94-h));
+  float spiral=polar0+radialT*(3.4+1.8*force)-time*(.45+.9*force);
+  float streak=pow(saturate(.5+.5*sin(spiral*3+radialT*5)),6);
+  float ripple=pow(saturate(.5+.5*cos(radialT*14-time*(2.2+2.5*force))),3);
+  ambientPull=inflowGate*streak*(.08+.20*hover+.28*force)*(.65+.55*ripple)*flag(flags,1);
+ }
+
  float stream=0;
  if(force>.001){
  // Archimedean inflow, locked to the actual pointer direction. Keep the
@@ -92,12 +110,59 @@ float4 ps(V i) : SV_TARGET {
  }
  stream+=gauss((r-h-.024)/max(aa,.015))*force*(.4+.22*cos(polar*3-time*8));
  }
- float heat=((band+arc)*beam*.86+glow+ring*1.42+sparks+flare+stream)*p1.x*(1+.16*hover+.24*force+.42*max(burst,0));
+
+ float heat=((band+arc)*beam*.86+glow+ring*1.42+sparks+flare+stream+ambientPull)*p1.x*(1+.16*hover+.24*force+.42*max(burst,0));
  float3 tint=max(p3.xyz,float3(.03,.03,.03));
  float3 color=1-exp(-heat*(tint*2+heat*heat*.36+m*.15));
  float visible=smoothstep(h-aa*.55,h+aa*.55,r);
  color*=visible;
- float alpha=max(1-visible,saturate(max(max(color.r,color.g),color.b)*1.55))*saturate(p2.y);
+ float plasmaAlpha=saturate(max(max(color.r,color.g),color.b)*1.55);
+ float alpha=max(1-visible,plasmaAlpha)*saturate(p2.y);
+
+ // Circumscribed live gravitational lensing & refraction of the captured desktop patch.
+ if(refract.x>.5){
+  float strength=saturate(refract.y/3.)*3.;
+  float outerR=.99;
+  float edgeMask=smoothstep(outerR,.80,r)*saturate(p2.y);
+  if(edgeMask>.001 && strength>.001){
+   float falloff=pow(saturate((outerR-r)/max(.05,outerR-h)),1.25);
+   // Subtle gravitational ripple moving inward toward the horizon.
+   float rippleWave=sin(r*18-time*(2.4+3.2*force))*falloff*.036*(.55+hover+force);
+   // Frame-dragging swirl that pulls nearby desktop details tangentially inward.
+   float swirl=falloff*falloff*(.58+.55*m+.45*hover+1.25*force+.85*capture)*strength;
+   float sn,cs;sincos(swirl,sn,cs);
+   float2 spun=float2(cs*i.uv.x-sn*i.uv.y,sn*i.uv.x+cs*i.uv.y);
+   // Deflect sample radius outward near the horizon (classic Einstein lens bending)
+   // combined with inward tidal pull ripples.
+   float lensFactor=1.+falloff*(.58+.25*m+.52*force)*strength+rippleWave;
+   float chrom=falloff*.018*strength*(1+.65*force+.4*hover);
+   float2 uvR=spun*(lensFactor-chrom)*float2(.5,-.5)+.5;
+   float2 uvG=spun*lensFactor*float2(.5,-.5)+.5;
+   float2 uvB=spun*(lensFactor+chrom)*float2(.5,-.5)+.5;
+   float3 bg=float3(
+    backdrop.SampleLevel(backdropSampler,saturate(uvR),0).r,
+    backdrop.SampleLevel(backdropSampler,saturate(uvG),0).g,
+    backdrop.SampleLevel(backdropSampler,saturate(uvB),0).b
+   );
+   // Darken and warmly redshift background light as it approaches the event horizon.
+   float shadowAtten=smoothstep(h,h+.24,r);
+   float redshift=falloff*(.26+.34*force);
+   bg*=lerp(float3(.40,.22,.11),float3(1,1,1),shadowAtten);
+   bg+=tint*redshift*.10*shadowAtten;
+   // Subtle caustic Einstein shimmer ring around the lensed boundary.
+   float caustic=gauss((r-(h+.26+.07*force))/(.065+.025*force))*falloff*(.12+.24*force+.12*hover)*strength;
+   float3 lensed=(bg+tint*caustic)*visible;
+   float lensAlpha=edgeMask;
+   // Composite emissive black hole plasma over the refracted desktop patch.
+   float3 outRgb=lerp(lensed*lensAlpha,lerp(lensed,color,saturate(plasmaAlpha*1.15))+color*.35,saturate(plasmaAlpha*visible));
+   float outAlpha=max(alpha,lensAlpha*(1-smoothstep(.94,.995,r)));
+   // Keep horizon pitch black & fully opaque.
+   outRgb*=visible;
+   if(p3.w>.5 && abs(r-.95)<aa) return float4(0,1,.7,1);
+   return float4(saturate(outRgb*p2.y),saturate(outAlpha))*(1-smoothstep(.96,1,r));
+  }
+ }
+
  if(p3.w>.5 && abs(r-.95)<aa) return float4(0,1,.7,1);
  return float4(color*p2.y,alpha)*(1-smoothstep(.94,1,r));
 }

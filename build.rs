@@ -4,14 +4,14 @@ use std::{
     process::Command,
 };
 
-fn find_rc_exe() -> Option<PathBuf> {
-    if let Ok(path) = env::var("RC_PATH") {
+fn find_sdk_tool(env_var: &str, exe_name: &str) -> Option<PathBuf> {
+    if let Ok(path) = env::var(env_var) {
         let p = PathBuf::from(path);
         if p.is_file() {
             return Some(p);
         }
     }
-    if let Ok(output) = Command::new("where.exe").arg("rc.exe").output()
+    if let Ok(output) = Command::new("where.exe").arg(exe_name).output()
         && output.status.success()
     {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -23,14 +23,28 @@ fn find_rc_exe() -> Option<PathBuf> {
     }
     let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if let Ok(entries) = fs::read_dir(kits) {
+        let rel = format!(r"x64\{exe_name}");
         let mut versions: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path().join(r"x64\rc.exe")))
+            .filter_map(|e| e.ok().map(|e| e.path().join(&rel)))
             .filter(|p| p.is_file())
             .collect();
         versions.sort();
         return versions.pop();
     }
     None
+}
+
+fn compile_shader(fxc: &Path, src: &Path, out: &Path, entry: &str, profile: &str) {
+    let status = Command::new(fxc)
+        .args(["/nologo", "/O3", "/T", profile, "/E", entry, "/Fo"])
+        .arg(out)
+        .arg(src)
+        .status()
+        .expect("run fxc.exe");
+    assert!(
+        status.success(),
+        "fxc.exe failed compiling {entry} ({profile}) with status {status}"
+    );
 }
 
 fn parse_version(v: &str) -> (u32, u32, u32, u32) {
@@ -46,6 +60,7 @@ fn parse_version(v: &str) -> (u32, u32, u32, u32) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/blackhole.hlsl");
     println!("cargo:rerun-if-changed=assets/icons/event-horizon.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -53,20 +68,40 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    // Precompile HLSL shaders at build time to avoid loading d3dcompiler_47.dll (4.5 MiB) at runtime.
+    let fxc = find_sdk_tool("FXC_PATH", "fxc.exe")
+        .expect("Windows SDK fxc.exe not found; required to precompile HLSL shaders.");
+    let hlsl = manifest_dir.join("src/blackhole.hlsl");
+    compile_shader(
+        &fxc,
+        &hlsl,
+        &out_dir.join("blackhole_vs.cso"),
+        "vs",
+        "vs_5_0",
+    );
+    compile_shader(
+        &fxc,
+        &hlsl,
+        &out_dir.join("blackhole_ps.cso"),
+        "ps",
+        "ps_5_0",
+    );
+
     let icon = manifest_dir.join("assets/icons/event-horizon.ico");
     if !icon.is_file() {
         println!("cargo:warning=Missing icon file at {}", icon.display());
         return;
     }
 
-    let Some(rc) = find_rc_exe() else {
+    let Some(rc) = find_sdk_tool("RC_PATH", "rc.exe") else {
         println!(
             "cargo:warning=Windows SDK rc.exe not found; skipping embedded icon/version resources."
         );
         return;
     };
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
     let (maj, min, pat, bld) = parse_version(&pkg_version);
     let file_ver_comma = format!("{maj},{min},{pat},{bld}");

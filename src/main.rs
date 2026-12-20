@@ -24,9 +24,12 @@ thread_local! {
     static WINDOW: Cell<HWND> = Cell::default();
     static LOCKED: Cell<bool> = const { Cell::new(false) };
     static HOVERING: Cell<bool> = const { Cell::new(false) };
+    static CHECK_QUEUED: Cell<bool> = const { Cell::new(false) };
+    static MOVE_QUEUED: Cell<bool> = const { Cell::new(false) };
     static TASK: Cell<u32> = const { Cell::new(0) };
 }
 const CHECK: u32 = WM_APP + 10;
+const MOVED: u32 = WM_APP + 11;
 const CHANGE: u32 = WM_APP + 1;
 const SHELL_PROGMAN: [u16; 7] = [
     b'P' as u16,
@@ -83,7 +86,7 @@ unsafe extern "system" fn visibility(
     if GetAncestor(h, GA_ROOT) == h {
         if !GetPropW(h, w!("rustyfiles.DesktopCover")).is_invalid() {
             post(target, CHECK, 0);
-        } else {
+        } else if !CHECK_QUEUED.replace(true) {
             SetTimer(Some(target), 2, 120, None);
         }
     }
@@ -111,6 +114,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                             0,
                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                         );
+                        if !MOVE_QUEUED.replace(true) {
+                            post(h, MOVED, 0);
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -477,6 +483,14 @@ unsafe fn run() -> Result<()> {
     };
     let mut hz = position(h, &s, 48)?;
     let mut gpu = Renderer::new(h, &s.gpu).or_else(|_| Renderer::new(h, "auto"))?;
+    let _ = SetWindowDisplayAffinity(
+        h,
+        if s.refraction {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        },
+    );
     log.add(format!(
         "backend=D3D11 gpu={:?} stats={stats:?} init_ms={}",
         gpu.name,
@@ -493,7 +507,6 @@ unsafe fn run() -> Result<()> {
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
-        (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     ]
     .map(|(a, b)| {
         SetWinEventHook(
@@ -510,6 +523,10 @@ unsafe fn run() -> Result<()> {
         (0u32, false, false, false, 0, true, u32::MAX);
     let mut attraction = Attraction::default();
     let mut last = Instant::now();
+    let mut last_capture: Option<Instant> = None;
+    let mut last_capture_rect = (i32::MIN, i32::MIN, 0i32);
+    let mut last_dupl_state: Option<bool> = None;
+    let mut was_stopped = false;
     let mut msg = MSG::default();
     post(h, CHECK, 0);
     if configure {
@@ -542,7 +559,7 @@ unsafe fn run() -> Result<()> {
         }
         let m = msg.message;
         let v = msg.wParam.0;
-        if msg.hwnd != h || !(m == WM_TIMER || (CHANGE..=CHECK).contains(&m)) {
+        if msg.hwnd != h || !(m == WM_TIMER || (CHANGE..=MOVED).contains(&m)) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             continue;
@@ -573,6 +590,7 @@ unsafe fn run() -> Result<()> {
             }
             (WM_TIMER, 2) | (CHECK, _) => {
                 let _ = KillTimer(Some(h), 2);
+                CHECK_QUEUED.set(false);
                 if m == CHECK && v == 99 {
                     settings::show(h);
                 }
@@ -633,6 +651,18 @@ unsafe fn run() -> Result<()> {
                         gpu = Renderer::new(h, &new.gpu).or_else(|_| Renderer::new(h, "auto"))?;
                     }
                     s = new;
+                    let _ = SetWindowDisplayAffinity(
+                        h,
+                        if s.refraction {
+                            WDA_EXCLUDEFROMCAPTURE
+                        } else {
+                            WDA_NONE
+                        },
+                    );
+                    if !s.refraction {
+                        gpu.clear_backdrop();
+                    }
+                    last_capture = None;
                     LOCKED.set(s.locked);
                     log.level = s.log_level;
                     motion.target = growth(&s, stats);
@@ -711,10 +741,20 @@ unsafe fn run() -> Result<()> {
                     redraw = true;
                     log.add("explorer_restart".into());
                 }
+                11 => {
+                    MOVE_QUEUED.set(false);
+                    redraw = true;
+                }
                 _ => continue,
             },
         }
         let stopped = hidden || blocked != 0;
+        if stopped && !was_stopped {
+            gpu.clear_backdrop();
+            last_dupl_state = None;
+            gpu.trim();
+        }
+        was_stopped = stopped;
         if (!stopped && redraw) || sample || (size == 0 && log.frames == 0) {
             let now = Instant::now();
             let dt = (now - last).as_secs_f32();
@@ -734,11 +774,49 @@ unsafe fn run() -> Result<()> {
                 size = next.max(1);
                 needs_resize = false;
                 hz = position(h, &s, size)?;
+                last_capture = None;
                 if log.level >= 2 {
                     log.add(format!("size={size} hz={hz} z=bottom"));
                 }
             }
             let draw_size = if size > 0 { size } else { next.max(1) };
+            // Capture only the circumscribed desktop patch when refraction is enabled.
+            // GPU-to-GPU DXGI Desktop Duplication polls non-blocking every frame at
+            // near-zero CPU cost; BitBlt fallback stays gently throttled.
+            let mut refract_params = [0.0f32; 4];
+            if s.refraction && !sample && !stopped && s.refraction_strength > 0. {
+                let mut rect = RECT::default();
+                if GetWindowRect(h, &mut rect).is_ok() {
+                    let cur_rect = (rect.left, rect.top, draw_size);
+                    let due = gpu.uses_gpu_duplication() || cur_rect != last_capture_rect || {
+                        let interval_ms = if drag || attraction.capture > 0. || GRAB.get().is_some()
+                        {
+                            33
+                        } else {
+                            100
+                        };
+                        last_capture
+                            .is_none_or(|t| now.duration_since(t).as_millis() >= interval_ms)
+                    };
+                    if due && gpu.capture_backdrop(rect.left, rect.top, draw_size as u32) {
+                        last_capture = Some(now);
+                        last_capture_rect = cur_rect;
+                        let dupl_now = gpu.uses_gpu_duplication();
+                        if last_dupl_state != Some(dupl_now) {
+                            last_dupl_state = Some(dupl_now);
+                            log.add(format!(
+                                "refraction_backend={}",
+                                if dupl_now {
+                                    "dxgi_duplication"
+                                } else {
+                                    "bitblt"
+                                }
+                            ));
+                        }
+                    }
+                    refract_params = [1.0, s.refraction_strength, 0.0, 0.0];
+                }
+            }
             let input = attraction.step(if s.paused { 0. } else { dt }, drag);
             let [r, g, b] = s.color;
             let args = [
@@ -760,11 +838,13 @@ unsafe fn run() -> Result<()> {
                 s.debug as u8 as f32,
             ];
             let begin = Instant::now();
-            if let Err(e) = gpu.draw_interactive(draw_size as u32, args, input) {
+            if let Err(e) = gpu.draw_with_refraction(draw_size as u32, args, input, refract_params)
+            {
                 log.add(format!("device_error={:?}", e.code()));
                 drop(gpu);
                 gpu = Renderer::new(h, "auto")?;
-                gpu.draw_interactive(draw_size as u32, args, input)?;
+                last_capture = None;
+                gpu.draw_with_refraction(draw_size as u32, args, input, refract_params)?;
                 log.add("recovered".into());
             }
             if sample {
@@ -783,7 +863,7 @@ unsafe fn run() -> Result<()> {
                 ));
             }
         }
-        let rate = motion.fps(
+        let mut rate = motion.fps(
             stopped,
             hover
                 || drag
@@ -793,6 +873,15 @@ unsafe fn run() -> Result<()> {
             &s,
             hz,
         );
+        // Keep live refraction and inflow fluid when active (unless paused, hidden, or eco mode).
+        if rate > 0 && s.refraction && s.gpu != "eco" {
+            let floor = if hover || drag || GRAB.get().is_some() {
+                60
+            } else {
+                s.fps.min(30)
+            };
+            rate = rate.max(floor.min(hz));
+        }
         if rate != fps {
             fps = rate;
             let _ = KillTimer(Some(h), 1);

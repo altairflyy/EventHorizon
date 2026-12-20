@@ -18,6 +18,8 @@ pub struct Settings {
     pub particles: f32,
     pub bloom: f32,
     pub lens: f32,
+    pub refraction: bool,
+    pub refraction_strength: f32,
     pub opacity: f32,
     pub quality: f32,
     pub effects: f32,
@@ -49,6 +51,8 @@ impl Default for Settings {
             particles: 1.,
             bloom: 1.,
             lens: 1.,
+            refraction: true,
+            refraction_strength: 1.,
             opacity: 1.,
             quality: 1.,
             effects: 255.,
@@ -106,6 +110,7 @@ impl Settings {
         clamp!(particles, 0., 10.);
         clamp!(bloom, 0., 10.);
         clamp!(lens, 0., 10.);
+        clamp!(refraction_strength, 0., 3.);
         clamp!(opacity, 0.1, 1.);
         clamp!(quality, 0., 3.);
         clamp!(effects, 0., 65535.);

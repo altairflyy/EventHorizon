@@ -2,21 +2,268 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, HWND},
         Graphics::{
-            Direct3D::{
-                D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile,
-                ID3DBlob,
-            },
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST},
             Direct3D11::*,
             DirectComposition::*,
             Dxgi::{Common::*, *},
+            Gdi::*,
         },
     },
-    core::{Interface, PCSTR},
+    core::{Interface, Result},
 };
+
+const VS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blackhole_vs.cso"));
+const PS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blackhole_ps.cso"));
+
+/// GPU-to-GPU desktop duplicator for zero-stutter live refraction.
+/// Keeps a GPU-only copy of the active monitor so moving the black hole over a
+/// static desktop updates the lensed patch instantaneously without CPU readback.
+struct DesktopDuplicator {
+    dupl: IDXGIOutputDuplication,
+    desk: windows::Win32::Foundation::RECT,
+    cache: ID3D11Texture2D,
+    cache_w: u32,
+    cache_h: u32,
+    has_frame: bool,
+}
+
+impl DesktopDuplicator {
+    fn new(device: &ID3D11Device, dxgi_device: &IDXGIDevice, cx: i32, cy: i32) -> Result<Self> {
+        unsafe {
+            let adapter: IDXGIAdapter = dxgi_device.GetAdapter()?;
+            for i in 0..16 {
+                let Ok(output) = adapter.EnumOutputs(i) else {
+                    break;
+                };
+                let desc = output.GetDesc()?;
+                let r = desc.DesktopCoordinates;
+                if cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom {
+                    let output1: IDXGIOutput1 = output.cast()?;
+                    let dupl = output1.DuplicateOutput(device)?;
+                    let w = (r.right - r.left).max(1) as u32;
+                    let h = (r.bottom - r.top).max(1) as u32;
+                    let tdesc = D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: 0,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut cache = None;
+                    device.CreateTexture2D(&tdesc, None, Some(&mut cache))?;
+                    return Ok(Self {
+                        dupl,
+                        desk: r,
+                        cache: cache.unwrap(),
+                        cache_w: w,
+                        cache_h: h,
+                        has_frame: false,
+                    });
+                }
+            }
+            Err(windows::core::Error::new(
+                windows::core::HRESULT(0x887A0002u32 as i32),
+                "No matching DXGI output for desktop duplication",
+            ))
+        }
+    }
+
+    fn contains(&self, cx: i32, cy: i32) -> bool {
+        cx >= self.desk.left && cx < self.desk.right && cy >= self.desk.top && cy < self.desk.bottom
+    }
+
+    /// Pulls the latest desktop frame if available and copies only the patch
+    /// overlapping `(x, y, size, size)` into `dst` directly on the GPU.
+    /// Returns `Ok(true)` if `dst` was updated, `Ok(false)` if unchanged, or `Err`
+    /// if the duplication session was lost and should be recreated.
+    fn update_patch(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        dst: &ID3D11Texture2D,
+        x: i32,
+        y: i32,
+        size: u32,
+        force_copy: bool,
+    ) -> Result<bool> {
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            let got = self.dupl.AcquireNextFrame(0, &mut info, &mut resource);
+            let mut new_frame = false;
+            match got {
+                Ok(()) => {
+                    if let Some(res) = resource
+                        && let Ok(frame_tex) = res.cast::<ID3D11Texture2D>()
+                    {
+                        let mut fdesc = D3D11_TEXTURE2D_DESC::default();
+                        frame_tex.GetDesc(&mut fdesc);
+                        if fdesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                            && fdesc.Width == self.cache_w
+                            && fdesc.Height == self.cache_h
+                        {
+                            context.CopyResource(&self.cache, &frame_tex);
+                            self.has_frame = true;
+                            new_frame = true;
+                        }
+                    }
+                    let _ = self.dupl.ReleaseFrame();
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+                Err(e) => return Err(e),
+            }
+            if !self.has_frame || (!new_frame && !force_copy) {
+                return Ok(false);
+            }
+            let left = (x - self.desk.left).max(0);
+            let top = (y - self.desk.top).max(0);
+            let right = (x - self.desk.left + size as i32).min(self.cache_w as i32);
+            let bottom = (y - self.desk.top + size as i32).min(self.cache_h as i32);
+            if right <= left || bottom <= top {
+                return Ok(false);
+            }
+            let dst_x = (left - (x - self.desk.left)).max(0) as u32;
+            let dst_y = (top - (y - self.desk.top)).max(0) as u32;
+            let src_box = D3D11_BOX {
+                left: left as u32,
+                top: top as u32,
+                front: 0,
+                right: right as u32,
+                bottom: bottom as u32,
+                back: 1,
+            };
+            context.CopySubresourceRegion(dst, 0, dst_x, dst_y, 0, &self.cache, 0, Some(&src_box));
+            Ok(true)
+        }
+    }
+}
+
+struct Backdrop {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    size: u32,
+    texture: ID3D11Texture2D,
+    srv: [Option<ID3D11ShaderResourceView>; 1],
+}
+
+impl Backdrop {
+    fn new(device: &ID3D11Device, size: u32) -> Result<Self> {
+        let side = size.max(1);
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: side as i32,
+                    biHeight: -(side as i32), // top-down DIB matches D3D texture rows
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(Some(screen), &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            ReleaseDC(None, screen);
+            let old = SelectObject(dc, bmp.into());
+
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: side,
+                Height: side,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.unwrap();
+            let mut srv = None;
+            device.CreateShaderResourceView(&texture, None, Some(&mut srv))?;
+            Ok(Self {
+                dc,
+                bmp,
+                old,
+                bits: bits.cast(),
+                size: side,
+                texture,
+                srv: [srv],
+            })
+        }
+    }
+
+    fn capture(&self, context: &ID3D11DeviceContext, x: i32, y: i32) -> bool {
+        if self.bits.is_null() {
+            return false;
+        }
+        unsafe {
+            let screen = GetDC(None);
+            let ok = BitBlt(
+                self.dc,
+                0,
+                0,
+                self.size as i32,
+                self.size as i32,
+                Some(screen),
+                x,
+                y,
+                SRCCOPY,
+            )
+            .is_ok();
+            ReleaseDC(None, screen);
+            if ok {
+                context.UpdateSubresource(
+                    &self.texture,
+                    0,
+                    None,
+                    self.bits.cast(),
+                    self.size * 4,
+                    0,
+                );
+            }
+            ok
+        }
+    }
+}
+
+impl Drop for Backdrop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.is_invalid() {
+                if !self.old.is_invalid() {
+                    let _ = SelectObject(self.dc, self.old);
+                }
+                if !self.bmp.is_invalid() {
+                    let _ = DeleteObject(self.bmp.into());
+                }
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+}
 
 pub struct Renderer {
     pub name: String,
     device: ID3D11Device,
+    dxgi_device: IDXGIDevice,
     context: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
     _composition: IDCompositionDevice,
@@ -25,7 +272,13 @@ pub struct Renderer {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
+    sampler: [Option<ID3D11SamplerState>; 1],
     view: [Option<ID3D11RenderTargetView>; 1],
+    backdrop: Option<Backdrop>,
+    duplicator: Option<DesktopDuplicator>,
+    dupl_retry_after: Option<std::time::Instant>,
+    last_patch_rect: (i32, i32, u32),
+    backdrop_valid: bool,
     capacity: u32,
     size: u32,
     raster: ID3D11RasterizerState,
@@ -41,9 +294,11 @@ impl Renderer {
             self.context.PSSetShader(&self.pixel, None);
             let cb = [Some(self.constants.clone())];
             self.context.PSSetConstantBuffers(0, Some(&cb));
+            self.context.PSSetSamplers(0, Some(&self.sampler));
         }
     }
-    pub fn new(hwnd: HWND, gpu: &str) -> windows::core::Result<Self> {
+
+    pub fn new(hwnd: HWND, gpu: &str) -> Result<Self> {
         // COM interfaces and GPU resources are owned by this renderer; all pointers passed to
         // D3D are valid for the duration of their calls and the HWND is owned by the caller.
         unsafe {
@@ -118,27 +373,21 @@ impl Renderer {
             };
             let swap =
                 factory.CreateSwapChainForComposition(&device, &desc, None::<&IDXGIOutput>)?;
-            let dxgi: IDXGIDevice = device.cast()?;
-            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let dxgi_device: IDXGIDevice = device.cast()?;
+            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
             let target = composition.CreateTargetForHwnd(hwnd, true)?;
             let visual = composition.CreateVisual()?;
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
             composition.Commit()?;
-            let vs = compile(b"vs\0", b"vs_5_0\0")?;
-            let ps = compile(b"ps\0", b"ps_5_0\0")?;
             let mut vertex = None;
             let mut pixel = None;
             device.CreateVertexShader(
-                blob_bytes(&vs),
+                VS_BYTECODE,
                 None::<&ID3D11ClassLinkage>,
                 Some(&mut vertex),
             )?;
-            device.CreatePixelShader(
-                blob_bytes(&ps),
-                None::<&ID3D11ClassLinkage>,
-                Some(&mut pixel),
-            )?;
+            device.CreatePixelShader(PS_BYTECODE, None::<&ID3D11ClassLinkage>, Some(&mut pixel))?;
             let mut raster = None;
             let raster_desc = D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
@@ -149,7 +398,7 @@ impl Renderer {
             device.CreateRasterizerState(&raster_desc, Some(&mut raster))?;
             let mut constants = None;
             let buffer = D3D11_BUFFER_DESC {
-                ByteWidth: 80,
+                ByteWidth: 96, // 6 * float4 (p0, p1, p2, p3, pull, refract)
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 CPUAccessFlags: 0,
@@ -157,9 +406,20 @@ impl Renderer {
                 StructureByteStride: 0,
             };
             device.CreateBuffer(&buffer, None, Some(&mut constants))?;
+            let mut sampler = None;
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
             let renderer = Self {
                 name,
                 device,
+                dxgi_device,
                 context,
                 swap,
                 _composition: composition,
@@ -168,7 +428,13 @@ impl Renderer {
                 vertex: vertex.unwrap(),
                 pixel: pixel.unwrap(),
                 constants: constants.unwrap(),
+                sampler: [sampler],
                 view: [None],
+                backdrop: None,
+                duplicator: None,
+                dupl_retry_after: None,
+                last_patch_rect: (i32::MIN, i32::MIN, 0),
+                backdrop_valid: false,
                 size: 1,
                 capacity: 512,
                 raster: raster.unwrap(),
@@ -177,18 +443,152 @@ impl Renderer {
             Ok(renderer)
         }
     }
-    pub fn draw(&mut self, size: u32, params: [f32; 16]) -> windows::core::Result<()> {
-        self.draw_interactive(size, params, [0.; 4])
+
+    /// Ask DXGI/GPU driver to release temporary internal memory when hidden or paused.
+    pub fn trim(&self) {
+        if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
     }
+
+    pub fn clear_backdrop(&mut self) {
+        self.backdrop_valid = false;
+        self.duplicator = None;
+        self.last_patch_rect = (i32::MIN, i32::MIN, 0);
+        if self.backdrop.is_some() {
+            unsafe {
+                self.context.PSSetShaderResources(0, Some(&[None]));
+            }
+            self.backdrop = None;
+        }
+    }
+
+    pub fn uses_gpu_duplication(&self) -> bool {
+        self.duplicator.is_some()
+    }
+
+    /// Updates the circumscribed desktop patch for live lensing.
+    /// Prefers GPU-to-GPU DXGI Desktop Duplication (near-zero CPU, full refresh
+    /// smoothness) and falls back cleanly to targeted `BitBlt` if unavailable.
+    pub fn capture_backdrop(&mut self, x: i32, y: i32, size: u32) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let needs_alloc = self.backdrop.as_ref().is_none_or(|b| b.size != size);
+        if needs_alloc {
+            if self.backdrop.is_some() {
+                unsafe {
+                    self.context.PSSetShaderResources(0, Some(&[None]));
+                }
+                self.backdrop = None;
+            }
+            self.backdrop_valid = false;
+            self.last_patch_rect = (i32::MIN, i32::MIN, 0);
+            let Ok(b) = Backdrop::new(&self.device, size) else {
+                return false;
+            };
+            unsafe {
+                self.context.PSSetShaderResources(0, Some(&b.srv));
+            }
+            self.backdrop = Some(b);
+        }
+
+        let cx = x + size as i32 / 2;
+        let cy = y + size as i32 / 2;
+        let rect_changed = self.last_patch_rect != (x, y, size);
+
+        // Try GPU-to-GPU Desktop Duplication first.
+        let need_new_dupl = self.duplicator.as_ref().is_none_or(|d| !d.contains(cx, cy));
+        if need_new_dupl {
+            let can_retry = self
+                .dupl_retry_after
+                .is_none_or(|t| std::time::Instant::now() >= t);
+            if can_retry {
+                self.duplicator =
+                    match DesktopDuplicator::new(&self.device, &self.dxgi_device, cx, cy) {
+                        Ok(d) => {
+                            self.dupl_retry_after = None;
+                            Some(d)
+                        }
+                        Err(_) => {
+                            self.dupl_retry_after =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                            None
+                        }
+                    };
+            }
+        }
+
+        if let (Some(dupl), Some(b)) = (self.duplicator.as_mut(), self.backdrop.as_ref()) {
+            match dupl.update_patch(
+                &self.context,
+                &b.texture,
+                x,
+                y,
+                size,
+                rect_changed || !self.backdrop_valid,
+            ) {
+                Ok(updated) => {
+                    if updated {
+                        self.backdrop_valid = true;
+                        self.last_patch_rect = (x, y, size);
+                    }
+                    // If the monitor had no new frame and we already hold a valid patch,
+                    // keep reusing the cached GPU texture at zero cost.
+                    return self.backdrop_valid;
+                }
+                Err(_) => {
+                    // Access lost (mode switch / fullscreen transition / UAC); retry cleanly.
+                    self.duplicator = None;
+                    self.dupl_retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+                }
+            }
+        }
+
+        // Fallback: targeted BitBlt of the window patch only.
+        let ok = self
+            .backdrop
+            .as_ref()
+            .is_some_and(|b| b.capture(&self.context, x, y));
+        if ok {
+            self.backdrop_valid = true;
+            self.last_patch_rect = (x, y, size);
+        }
+        ok
+    }
+
+    pub fn draw(&mut self, size: u32, params: [f32; 16]) -> Result<()> {
+        self.draw_with_refraction(size, params, [0.; 4], [0.; 4])
+    }
+
     pub fn draw_interactive(
         &mut self,
         size: u32,
         base: [f32; 16],
         interaction: [f32; 4],
-    ) -> windows::core::Result<()> {
-        let mut params = [0f32; 20];
+    ) -> Result<()> {
+        self.draw_with_refraction(size, base, interaction, [0.; 4])
+    }
+
+    pub fn draw_with_refraction(
+        &mut self,
+        size: u32,
+        base: [f32; 16],
+        interaction: [f32; 4],
+        refraction: [f32; 4],
+    ) -> Result<()> {
+        let mut params = [0f32; 24];
         params[..16].copy_from_slice(&base);
-        params[16..].copy_from_slice(&interaction);
+        params[16..20].copy_from_slice(&interaction);
+        params[20] = if self.backdrop_valid {
+            refraction[0]
+        } else {
+            0.
+        };
+        params[21..24].copy_from_slice(&refraction[1..4]);
         if size == 0 {
             return Ok(());
         }
@@ -214,9 +614,11 @@ impl Renderer {
                 let texture: ID3D11Texture2D = self.swap.GetBuffer(0)?;
                 self.device
                     .CreateRenderTargetView(&texture, None, Some(&mut self.view[0]))?;
+                // Clear newly allocated back buffers once; subsequent draws overwrite the full viewport.
+                if let Some(view) = self.view[0].as_ref() {
+                    self.context.ClearRenderTargetView(view, &[0.0; 4]);
+                }
             }
-            let view = self.view[0].as_ref().unwrap();
-            self.context.ClearRenderTargetView(view, &[0.0; 4]);
             self.context
                 .OMSetRenderTargets(Some(&self.view), None::<&ID3D11DepthStencilView>);
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -236,12 +638,14 @@ impl Renderer {
             Ok(())
         }
     }
+
     /// Writes a BMP of the last parameters. Re-renders into the current back buffer
     /// before the copy because a flip-model back buffer is undefined after Present.
-    pub fn snapshot(&self, path: &std::path::Path) -> windows::core::Result<()> {
+    pub fn snapshot(&self, path: &std::path::Path) -> Result<()> {
         self.export_frame(path, false)
     }
-    fn export_frame(&self, path: &std::path::Path, transparent: bool) -> windows::core::Result<()> {
+
+    fn export_frame(&self, path: &std::path::Path, transparent: bool) -> Result<()> {
         unsafe {
             let texture: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -259,13 +663,6 @@ impl Renderer {
                 MinDepth: 0.,
                 MaxDepth: 1.,
             }]));
-            self.context.RSSetState(&self.raster);
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.vertex, None);
-            self.context.PSSetShader(&self.pixel, None);
-            self.context
-                .PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             self.context.Draw(3, 0);
             self.context
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
@@ -333,39 +730,13 @@ impl Renderer {
         }
     }
 }
-unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
-}
-unsafe fn compile(entry: &[u8], target: &[u8]) -> windows::core::Result<ID3DBlob> {
-    let source = include_bytes!("blackhole.hlsl");
-    let mut code = None;
-    let mut errors = None;
-    unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            PCSTR(entry.as_ptr()),
-            PCSTR(target.as_ptr()),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )?;
-    }
-    Ok(code.unwrap())
-}
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn shaders_compile() {
-        unsafe {
-            super::compile(b"vs\0", b"vs_5_0\0").expect("vertex shader compilation");
-            super::compile(b"ps\0", b"ps_5_0\0").expect("pixel shader compilation");
-        }
+        assert!(!super::VS_BYTECODE.is_empty());
+        assert!(!super::PS_BYTECODE.is_empty());
     }
 }
 
@@ -491,6 +862,43 @@ mod gpu_preview_test {
                 r.draw_interactive(288, args, input).unwrap();
                 r.snapshot(&out.join(format!("{k:03}.bmp"))).unwrap();
             }
+            // Verify live desktop lensing path with a synthetic high-contrast grid backdrop.
+            let gsize = 384u32;
+            let mut grid_px = vec![0u8; (gsize * gsize * 4) as usize];
+            for y in 0..gsize {
+                for x in 0..gsize {
+                    let i = ((y * gsize + x) * 4) as usize;
+                    let on_line = x % 24 < 2 || y % 24 < 2;
+                    let bg = if on_line {
+                        [210u8, 185, 145, 255]
+                    } else {
+                        [28u8, 32, 42, 255]
+                    };
+                    grid_px[i..i + 4].copy_from_slice(&bg);
+                }
+            }
+            let b = Backdrop::new(&r.device, gsize).unwrap();
+            std::ptr::copy_nonoverlapping(grid_px.as_ptr(), b.bits, grid_px.len());
+            r.context
+                .UpdateSubresource(&b.texture, 0, None, b.bits.cast(), gsize * 4, 0);
+            r.context.PSSetShaderResources(0, Some(&b.srv));
+            r.backdrop = Some(b);
+            r.backdrop_valid = true;
+            let mut pull = crate::model::Attraction::default();
+            pull.aim([0.75, 0.35]);
+            let input = pull.step(0.033, true);
+            r.draw_with_refraction(
+                gsize,
+                [
+                    1.5, 0.25, 0.7, 0., 1., 1., 1., 1., 1., 1., 1., 255., 1., 0.55, 0.2, 0.,
+                ],
+                input,
+                [1., 1.2, 0., 0.],
+            )
+            .unwrap();
+            r.snapshot(std::path::Path::new("target/refraction-preview.bmp"))
+                .unwrap();
+            r.clear_backdrop();
             drop(r);
             DestroyWindow(hwnd).unwrap();
             CoUninitialize();
