@@ -1,5 +1,6 @@
 /target
 /dist
+/staging
 *.log
 *.bmp
 *.toml.tmp

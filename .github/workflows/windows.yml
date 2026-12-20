@@ -1,16 +1,52 @@
-name: Windows
-on: workflow_dispatch
+name: Windows CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
-  portable:
+  build-and-test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
-      - run: ./scripts/package.ps1
-      - uses: actions/upload-artifact@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure stable Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
         with:
-          name: EventHorizon
-          path: dist/
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # Hardware GPU renderer and Recycle Bin round-trip tests remain local-only
+      # because hosted Windows runners do not expose a physical GPU.
+      - name: Format, Clippy, unit/integration tests, and package
+        shell: pwsh
+        run: ./scripts/package.ps1 -OutDir staging
+
+      - name: Upload portable build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EventHorizon-windows-x64
+          path: |
+            staging/EventHorizon.exe
+            staging/EventHorizon-*-windows-x64-portable.zip
+            staging/SHA256SUMS.txt
+            staging/THIRD-PARTY.txt
+          if-no-files-found: error
