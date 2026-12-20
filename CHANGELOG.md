@@ -4,6 +4,23 @@ All notable changes to **Event Horizon** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+### Fixed
+- Fixed `INVALID_FILE_ATTRIBUTES` handling in `recycle()` so real `GetFileAttributesW` errors are reported directly instead of being masked as `E_ACCESSDENIED`.
+- Fixed a potential `size = 0` draw state when a drag (`GRAB`) overlaps a settings reload, display change, or Explorer restart by replacing the reset with a dedicated `needs_resize` flag.
+- Cleaned up temporary recovery journal (`pending-{pid}.tmp`) and settings (`*.toml.tmp`) files on failure paths.
+- Guarded `SHChangeNotifyDeregister`, `UnhookWinEvent`, and the `visibility()` WinEvent hook against invalid handles and self-events.
+- Added `sync_all()` before atomic `event-horizon.toml` replacement.
+
+### Changed
+- Added strict fixed-drive path validation (`is_safe_fixed_drive_path`), `gpu` setting sanitization (trimmed, 128-byte UTF-8-safe cap), inline TOML comment stripping in RustyFiles `dock_size` parsing, and `USERNAME` validation before constructing the named-pipe path.
+- Deduplicated `WM_MOUSEMOVE` hover transitions with a `HOVERING` flag to eliminate redundant `TrackMouseEvent` calls and `WM_APP + 5` message flooding.
+- Replaced per-window heap `String` allocation in `covered()` with stack-only UTF-16 shell class matching.
+- Bound static Direct3D 11 pipeline state once during renderer initialization and removed redundant per-frame COM `AddRef`/`Release` clones.
+- Added safe early-outs in `src/blackhole.hlsl` for negligible plasma/arc/inflow contributions and low-detail scales.
+- Added unit tests for fixed-drive path validation, RustyFiles `dock_size` parsing, shell class matching, and GPU setting clamping.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

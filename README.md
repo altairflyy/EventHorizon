@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/altairflyy/EventHorizon/releases/tag/v0.2.0">
+  <a href="https://github.com/altairflyy/EventHorizon/releases/tag/v0.2.1">
     <img src="https://img.shields.io/github/v/release/altairflyy/EventHorizon?include_prereleases&style=flat-square&color=d98a36&label=release" alt="Latest release" />
   </a>
   <a href="https://github.com/altairflyy/EventHorizon/actions/workflows/windows.yml">
@@ -22,11 +22,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.2.0/EventHorizon.exe">
-    <img src="https://img.shields.io/badge/Download-EventHorizon.exe%20(v0.2.0)-d98a36?style=for-the-badge" alt="Download EventHorizon.exe v0.2.0" />
+  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon.exe">
+    <img src="https://img.shields.io/badge/Download-EventHorizon.exe%20(v0.2.1)-d98a36?style=for-the-badge" alt="Download EventHorizon.exe v0.2.1" />
   </a>
   &nbsp;
-  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.2.0/EventHorizon-v0.2.0-windows-x64-portable.zip">
+  <a href="https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon-v0.2.1-windows-x64-portable.zip">
     <img src="https://img.shields.io/badge/Portable%20ZIP-Windows%20x64-2b3137?style=for-the-badge" alt="Download portable ZIP" />
   </a>
 </p>
@@ -62,7 +62,7 @@
 
 ## Download & Getting Started
 
-1. Download **[EventHorizon.exe](https://github.com/altairflyy/EventHorizon/releases/download/v0.2.0/EventHorizon.exe)** or **[EventHorizon-v0.2.0-windows-x64-portable.zip](https://github.com/altairflyy/EventHorizon/releases/download/v0.2.0/EventHorizon-v0.2.0-windows-x64-portable.zip)** from the [v0.2.0 release](https://github.com/altairflyy/EventHorizon/releases/tag/v0.2.0).
+1. Download **[EventHorizon.exe](https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon.exe)** or **[EventHorizon-v0.2.1-windows-x64-portable.zip](https://github.com/altairflyy/EventHorizon/releases/download/v0.2.1/EventHorizon-v0.2.1-windows-x64-portable.zip)** from the [v0.2.1 release](https://github.com/altairflyy/EventHorizon/releases/tag/v0.2.1).
 2. Place the executable in a writable folder (so it can store `event-horizon.toml` and optional logs alongside itself).
 3. Double-click `EventHorizon.exe` — no installer, no console window, no admin prompt.
 4. Drag files from Windows Explorer onto the black hole to recycle them, double-click to open the Recycle Bin, or right-click to access menu actions (Open, Empty, Properties, Settings, Lock Position, Pause Animations, Export Diagnostics, Exit).
