@@ -30,6 +30,8 @@ thread_local! {
 }
 const CHECK: u32 = WM_APP + 10;
 const MOVED: u32 = WM_APP + 11;
+const DRAG_EVENT: u32 = WM_APP + 12;
+const DESKTOP_GRAB: u32 = WM_APP + 13;
 const CHANGE: u32 = WM_APP + 1;
 const SHELL_PROGMAN: [u16; 7] = [
     b'P' as u16,
@@ -72,7 +74,7 @@ unsafe fn post(h: HWND, id: u32, v: usize) {
 }
 unsafe extern "system" fn visibility(
     _: HWINEVENTHOOK,
-    _: u32,
+    event: u32,
     h: HWND,
     obj: i32,
     _: i32,
@@ -81,6 +83,19 @@ unsafe extern "system" fn visibility(
 ) {
     let target = WINDOW.get();
     if target.is_invalid() || obj != 0 || h.is_invalid() || h == target {
+        return;
+    }
+    // RustyFiles checks WindowFromPoint while dragging. Restore our layer
+    // before it decides whether to hand the gesture to OLE.
+    if matches!(event, EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND) {
+        let root = GetAncestor(h, GA_ROOT);
+        if !root.is_invalid() && !GetPropW(root, w!("rustyfiles.DesktopCover")).is_invalid() {
+            post(
+                target,
+                DESKTOP_GRAB,
+                (event == EVENT_SYSTEM_CAPTURESTART) as usize,
+            );
+        }
         return;
     }
     if GetAncestor(h, GA_ROOT) == h {
@@ -505,6 +520,8 @@ unsafe fn run() -> Result<()> {
     let _ = WTSRegisterSessionNotification(h, 0);
     let hooks = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+        (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND),
+        (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
     ]
@@ -559,7 +576,7 @@ unsafe fn run() -> Result<()> {
         }
         let m = msg.message;
         let v = msg.wParam.0;
-        if msg.hwnd != h || !(m == WM_TIMER || (CHANGE..=MOVED).contains(&m)) {
+        if msg.hwnd != h || !(m == WM_TIMER || (CHANGE..=DESKTOP_GRAB).contains(&m)) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             continue;
@@ -567,6 +584,21 @@ unsafe fn run() -> Result<()> {
         let mut redraw = false;
         match (m, v) {
             (WM_TIMER, 4) => break,
+            (DRAG_EVENT, _) => {
+                log.add(format!("ole phase={} detail={:#x}", v, msg.lParam.0));
+                if v == 1 {
+                    post(h, CHECK, 0);
+                }
+                continue;
+            }
+            (DESKTOP_GRAB, _) => {
+                desktop_layer(h);
+                post(h, CHECK, 0);
+                if log.level >= 2 {
+                    log.add(format!("desktop_capture={v}"));
+                }
+                continue;
+            }
             (CHANGE, _) => {
                 SetTimer(Some(h), 3, 200, None);
                 continue;
@@ -626,6 +658,7 @@ unsafe fn run() -> Result<()> {
                         }
                     }
                     if drag != accepted {
+                        log.add(format!("ole accepted={accepted}"));
                         redraw = true;
                         drag = accepted;
                     }
@@ -670,7 +703,12 @@ unsafe fn run() -> Result<()> {
                     redraw = true;
                     post(h, CHECK, 0);
                 }
-                5 => hover = v != 0,
+                5 => {
+                    hover = v != 0;
+                    if hover && hidden {
+                        post(h, CHECK, 0);
+                    }
+                }
                 6 => {
                     let cmd = if v == 0 { menu(h, &s)? } else { 1 };
                     let op = match cmd {
@@ -733,8 +771,9 @@ unsafe fn run() -> Result<()> {
                     post(h, CHECK, 0);
                 }
                 9 => {
-                    drop(guard);
-                    guard = shell::register(h)?;
+                    if let Err(e) = guard.refresh_notifications() {
+                        log.add(format!("shell_subscription_error={:?}", e.code()));
+                    }
                     post(h, CHANGE, 0);
                     post(h, CHECK, 0);
                     needs_resize = true;

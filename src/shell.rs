@@ -269,9 +269,14 @@ impl IDropTarget_Impl for Target_Impl {
         pt: &POINTL,
         e: *mut DROPEFFECT,
     ) -> Result<()> {
-        self.1.set(unsafe {
-            SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(d.ok()?).is_ok()
-        });
+        let offered = unsafe { e.as_ref() }.ok_or(E_POINTER)?.0;
+        self.signal(12, 1, offered as isize);
+        let supported =
+            unsafe { SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(d.ok()?) };
+        self.1.set(supported.is_ok());
+        if let Err(err) = supported {
+            self.signal(12, 2, err.code().0 as isize);
+        }
         self.DragOver(k, pt, e)?;
         Ok(())
     }
@@ -300,6 +305,7 @@ impl IDropTarget_Impl for Target_Impl {
             *e = DROPEFFECT_NONE;
         }
         if !accept {
+            self.signal(12, 3, k.0 as isize);
             return Ok(());
         }
         unsafe {
@@ -338,23 +344,36 @@ pub fn register(h: HWND) -> Result<Guard> {
         let target: IDropTarget = Target(h, Cell::new(false)).into();
         RegisterDragDrop(h, &target)?;
         let mut guard = Guard(h, 0);
-        let pidl = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None)?;
-        guard.1 = SHChangeNotifyRegister(
-            h,
-            SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
-            SHCNE_ALLEVENTS.0 as i32,
-            WM_APP + 1,
-            1,
-            &SHChangeNotifyEntry {
-                pidl,
-                fRecursive: true.into(),
-            },
-        );
-        CoTaskMemFree(Some(pidl.cast()));
-        if guard.1 == 0 {
-            return Err(Error::from_thread());
-        }
+        guard.refresh_notifications()?;
         Ok(guard)
+    }
+}
+impl Guard {
+    /// OLE belongs to the window. Only the shell subscription needs renewal.
+    pub fn refresh_notifications(&mut self) -> Result<()> {
+        unsafe {
+            let pidl = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None)?;
+            let next = SHChangeNotifyRegister(
+                self.0,
+                SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
+                SHCNE_ALLEVENTS.0 as i32,
+                WM_APP + 1,
+                1,
+                &SHChangeNotifyEntry {
+                    pidl,
+                    fRecursive: true.into(),
+                },
+            );
+            CoTaskMemFree(Some(pidl.cast()));
+            if next == 0 {
+                return Err(Error::from_thread());
+            }
+            if self.1 != 0 && self.1 != next {
+                let _ = SHChangeNotifyDeregister(self.1);
+            }
+            self.1 = next;
+            Ok(())
+        }
     }
 }
 #[cfg(test)]
@@ -411,10 +430,30 @@ fn ole_roundtrip() {
         let f = std::fs::File::create_new(&p).unwrap();
         f.set_len(8192).unwrap();
         drop(f);
-        let item: IShellItem =
-            SHCreateItemFromParsingName(&windows::core::HSTRING::from(p.as_os_str()), None)
-                .unwrap();
-        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
+        // Match a file manager's folder-relative drag object, including non-ASCII paths.
+        let mut folder = std::ptr::null_mut();
+        let mut file = std::ptr::null_mut();
+        SHParseDisplayName(
+            &windows::core::HSTRING::from(p.parent().unwrap().as_os_str()),
+            None,
+            &mut folder,
+            0,
+            None,
+        )
+        .unwrap();
+        SHParseDisplayName(
+            &windows::core::HSTRING::from(p.as_os_str()),
+            None,
+            &mut file,
+            0,
+            None,
+        )
+        .unwrap();
+        let data: IDataObject =
+            SHCreateDataObject(Some(folder), Some(&[ILFindLastID(file)]), None).unwrap();
+        CoTaskMemFree(Some(folder.cast()));
+        CoTaskMemFree(Some(file.cast()));
+        println!("fixture={}", p.file_name().unwrap().to_string_lossy());
         let h = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("STATIC"),
@@ -430,9 +469,16 @@ fn ole_roundtrip() {
             None,
         )
         .unwrap();
-        let guard = register(h).unwrap();
+        let mut guard = register(h).unwrap();
+        guard.refresh_notifications().unwrap();
         let target: IDropTarget = Target(h, Cell::new(false)).into();
-        let mut effect = DROPEFFECT_MOVE;
+        let mut effect = DROPEFFECT_COPY | DROPEFFECT_LINK;
+        target
+            .DragEnter(&data, MK_LBUTTON, POINTL::default(), &mut effect)
+            .unwrap();
+        assert_eq!(effect, DROPEFFECT_NONE);
+        target.DragLeave().unwrap();
+        effect = DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK;
         target
             .DragEnter(&data, MK_LBUTTON, POINTL::default(), &mut effect)
             .unwrap();
@@ -454,7 +500,6 @@ fn ole_roundtrip() {
         drop(guard);
         drop(target);
         drop(data);
-        drop(item);
         DestroyWindow(h).unwrap();
         OleUninitialize();
     }
