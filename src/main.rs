@@ -26,6 +26,7 @@ thread_local! {
     static HOVERING: Cell<bool> = const { Cell::new(false) };
     static CHECK_QUEUED: Cell<bool> = const { Cell::new(false) };
     static MOVE_QUEUED: Cell<bool> = const { Cell::new(false) };
+    static DROP_PENDING: Cell<bool> = const { Cell::new(false) };
     static TASK: Cell<u32> = const { Cell::new(0) };
 }
 const CHECK: u32 = WM_APP + 10;
@@ -122,12 +123,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         GRAB.set(Some((dx, dy, true)));
                         let _ = SetWindowPos(
                             h,
-                            None,
+                            Some(HWND_TOP),
                             x,
                             y,
                             0,
                             0,
-                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
                         );
                         if !MOVE_QUEUED.replace(true) {
                             post(h, MOVED, 0);
@@ -168,6 +169,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_CAPTURECHANGED | WM_CANCELMODE | WM_LBUTTONUP => {
             if let Some((_, _, moved)) = GRAB.take() {
+                if moved {
+                    DROP_PENDING.set(true);
+                }
                 if GetCapture() == h {
                     let _ = ReleaseCapture();
                 }
@@ -250,11 +254,36 @@ unsafe fn cover() -> Option<HWND> {
     }
     None
 }
+unsafe fn desktop_anchor() -> Option<HWND> {
+    let mut next = GetTopWindow(None).ok();
+    for _ in 0..1024 {
+        let a = next?;
+        next = GetWindow(a, GW_HWNDNEXT).ok();
+        if !IsWindowVisible(a).as_bool() || IsIconic(a).as_bool() {
+            continue;
+        }
+        if !GetPropW(a, w!("rustyfiles.DesktopCover")).is_invalid() {
+            return Some(a);
+        }
+        let mut class = [0; 64];
+        let n = GetClassNameW(a, &mut class) as usize;
+        let name = &class[..n];
+        if name == SHELL_PROGMAN
+            || (name == SHELL_WORKERW
+                && FindWindowExW(Some(a), None, w!("SHELLDLL_DefView"), None).is_ok())
+        {
+            return Some(a);
+        }
+    }
+    None
+}
 unsafe fn desktop_layer(h: HWND) {
     if GRAB.get().is_some() {
         return;
     }
-    let after = if let Some(c) = cover() {
+    // During a shell restart there may be no desktop yet. HWND_BOTTOM
+    // can bury the widget behind the wallpaper until the next restart.
+    let after = if let Some(c) = desktop_anchor() {
         let prev = GetWindow(c, GW_HWNDPREV).unwrap_or(HWND_TOP);
         if prev == h {
             return;
@@ -265,7 +294,7 @@ unsafe fn desktop_layer(h: HWND) {
             prev
         }
     } else {
-        HWND_BOTTOM
+        return;
     };
     let _ = SetWindowPos(
         h,
@@ -635,13 +664,24 @@ unsafe fn run() -> Result<()> {
                         post(h, CHANGE, 0);
                     }
                 }
-                if cover().is_some() {
-                    desktop_layer(h);
+                desktop_layer(h);
+                let was_hidden = hidden;
+                hidden = !force && GRAB.get().is_none() && covered(h, s.gaming);
+                if was_hidden != hidden {
+                    if hidden {
+                        // Some shells reorder windows without a foreground event.
+                        SetTimer(Some(h), 5, 1500, None);
+                    } else {
+                        let _ = KillTimer(Some(h), 5);
+                    }
                 }
-                hidden = !force && covered(h, s.gaming);
-                redraw = size == 0 || (fps == 0 && !s.paused);
+                redraw = size == 0 || (was_hidden && !hidden) || (fps == 0 && !s.paused);
             }
             (WM_TIMER, 1) => redraw = true,
+            (WM_TIMER, 5) => {
+                post(h, CHECK, 0);
+                continue;
+            }
             (WM_TIMER, _) => continue,
             _ => match m - WM_APP {
                 2 => {
@@ -755,12 +795,17 @@ unsafe fn run() -> Result<()> {
                     post(h, CHECK, 0);
                 }
                 7 => {
+                    DROP_PENDING.set(false);
                     let mut r = RECT::default();
                     GetWindowRect(h, &mut r)?;
                     s.x = r.left;
                     s.y = r.top;
-                    s.save();
                     hz = position(h, &s, size.max(1))?;
+                    GetWindowRect(h, &mut r)?;
+                    s.x = r.left;
+                    s.y = r.top;
+                    s.save();
+                    log.add(format!("move_end x={} y={}", s.x, s.y));
                     redraw = true;
                     SetTimer(Some(h), 2, 90, None);
                     post(h, CHECK, 0);
@@ -787,7 +832,8 @@ unsafe fn run() -> Result<()> {
                 _ => continue,
             },
         }
-        let stopped = hidden || blocked != 0;
+        let moving = GRAB.get().is_some() || DROP_PENDING.get();
+        let stopped = (hidden && !moving) || blocked != 0;
         if stopped && !was_stopped {
             gpu.clear_backdrop();
             last_dupl_state = None;
@@ -809,7 +855,7 @@ unsafe fn run() -> Result<()> {
                 ((s.min + motion.current * (s.max - s.min)) * GetDpiForWindow(h) as f32 / 96.)
                     .round() as i32
             };
-            if (next != size || needs_resize) && GRAB.get().is_none() {
+            if (next != size || needs_resize) && !moving {
                 size = next.max(1);
                 needs_resize = false;
                 hz = position(h, &s, size)?;
@@ -978,5 +1024,57 @@ mod shell_class_tests {
         assert!(!is_shell_class(&utf16("Notepad")));
         assert!(!is_shell_class(&utf16("Progman2")));
         assert!(!is_shell_class(&[]));
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn release_restores_widget_between_app_and_marked_desktop() -> Result<()> {
+        unsafe {
+            let window = || {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP | WS_VISIBLE,
+                    -24000,
+                    -24000,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let desktop = window()?;
+            SetPropW(
+                desktop,
+                w!("rustyfiles.DesktopCover"),
+                Some(HANDLE(desktop.0)),
+            )?;
+            let app = window()?;
+            let widget = window()?;
+            GRAB.set(Some((2, 2, true)));
+            desktop_layer(widget);
+            assert_eq!(GetWindow(app, GW_HWNDPREV)?, widget);
+            proc(widget, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+            assert!(DROP_PENDING.get());
+            assert!(GRAB.get().is_none());
+            DROP_PENDING.set(false);
+            desktop_layer(widget);
+            assert_eq!(GetWindow(desktop, GW_HWNDPREV)?, widget);
+            assert_eq!(GetWindow(widget, GW_HWNDPREV)?, app);
+            assert!(covered(widget, false));
+            DestroyWindow(app)?;
+            assert!(!covered(widget, false));
+            DestroyWindow(widget)?;
+            RemovePropW(desktop, w!("rustyfiles.DesktopCover"))?;
+            DestroyWindow(desktop)?;
+        }
+        Ok(())
     }
 }

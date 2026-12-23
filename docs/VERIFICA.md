@@ -1,6 +1,6 @@
 # Technical Verification · v0.1.0 Preview Baseline
 
-> Historical development verification notes originally recorded for the `v0.1.0` preview. For later changes (`v0.2.0`–`v0.3.1`), see [CHANGELOG.md](../CHANGELOG.md).
+> Historical development verification notes originally recorded for the `v0.1.0` preview. For later changes (`v0.2.0`–`v0.3.2`), see [CHANGELOG.md](../CHANGELOG.md).
 
 ## Architecture Decisions
 
